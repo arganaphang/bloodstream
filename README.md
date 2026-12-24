@@ -60,3 +60,7 @@ driver reports; built-in speakers add a lot.
 - `tools/logo.py`: draws the logo and app icon.
 
 `blood test` checks the signal chain. `blood run -- bench` measures CPU use.
+
+## License
+
+[MIT](LICENSE)

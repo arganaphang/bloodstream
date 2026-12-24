@@ -1,0 +1,10 @@
+Package {
+    name: "bloodstream"
+    version: "0.1.0"
+    entry: "bloodstream.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["bs_*"]
+        macos: Link { c_sources: ["native/audio_mac.c"], c_flags: ["-std=c17", "-O2"], frameworks: ["CoreAudio", "CoreFoundation"] }
+    } }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
+}

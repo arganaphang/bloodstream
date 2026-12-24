@@ -1,0 +1,176 @@
+/// The pedalboard as the player sees it: which pedals are on it, in what order, set how.
+namespace bloodstream.rig
+
+@derive(std.Json)
+pub struct Pedal {
+    kind: u64 = 0
+    variant: u64 = 0
+    on: bool = true
+    vals: Vec<f64> = []
+    ir_path: str = ""
+}
+
+@derive(std.Json)
+pub struct Rig {
+    slots: Vec<Pedal>
+    order: Vec<u64>
+    master_db: f64 = 0.0
+    input_db: f64 = 0.0
+}
+
+pub fn Rig.empty() -> Rig {
+    let slots: Vec<Pedal> = []
+    for _ in 0..bloodstream.dsp.SLOTS { slots.push(Pedal {}) }
+    Rig { slots, order: [] }
+}
+
+/// A playable starting board.
+pub fn Rig.starter() -> Rig {
+    let r = Rig.empty()
+    for kind in [9u64, 1, 2, 3, 4, 7, 8, 10, 5, 6] { let _ = r.add(kind) }
+    for s in 0..r.slots.len() {
+        let k = r.slots[s].kind
+        r.slots[s].on = k == bloodstream.pedals.TUNER || k == bloodstream.pedals.DRIVE || k == bloodstream.pedals.AMP
+            || k == bloodstream.pedals.CAB || k == bloodstream.pedals.REVERB
+    }
+    r
+}
+
+priv fn defaults(kind: u64, variant: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in bloodstream.pedals.knobs(kind, variant) { out.push(k.def.to_f64()) }
+    out
+}
+
+/// Puts a new pedal at the end of the chain; `.None` when the board is full.
+pub fn Rig.add(mut r: Rig, kind: u64) -> Option<u64> {
+    for s in 0..r.slots.len() {
+        if r.slots[s].kind == 0 {
+            r.slots[s] = Pedal { kind, vals: defaults(kind, 0) }
+            r.order.push(s)
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn Rig.remove(mut r: Rig, slot: u64) {
+    r.order.retain { s => s != slot }
+    r.slots[slot] = Pedal {}
+}
+
+/// Moves the pedal at chain position `from` so that it ends up at position `to`.
+pub fn Rig.move_to(mut r: Rig, from: u64, to: u64) {
+    let n = r.order.len()
+    if from >= n || to >= n { return }
+    let s = r.order[from]
+    let i = from
+    while i < to { r.order[i] = r.order[i + 1]; i += 1 }
+    while i > to { r.order[i] = r.order[i - 1]; i -= 1 }
+    r.order[to] = s
+}
+
+/// Knobs both variants share keep their settings; the rest start at their defaults.
+pub fn Rig.set_variant(mut r: Rig, slot: u64, variant: u64) {
+    let kind = r.slots[slot].kind
+    let old = bloodstream.pedals.knobs(kind, r.slots[slot].variant)
+    let new = bloodstream.pedals.knobs(kind, variant)
+    let vals = defaults(kind, variant)
+    for i in 0..new.len() {
+        for j in 0..old.len() {
+            if old[j].name == new[i].name && j < r.slots[slot].vals.len() { vals[i] = r.slots[slot].vals[j] }
+        }
+    }
+    r.slots[slot].variant = variant
+    r.slots[slot].vals = move vals
+}
+
+pub fn Rig.set_knob(mut r: Rig, slot: u64, knob: u64, travel: f32) {
+    let k = bloodstream.pedals.knobs(r.slots[slot].kind, r.slots[slot].variant)
+    if knob < k.len() && knob < r.slots[slot].vals.len() { r.slots[slot].vals[knob] = k[knob].value(travel).to_f64() }
+}
+
+pub fn Rig.reset_knob(mut r: Rig, slot: u64, knob: u64) {
+    let k = bloodstream.pedals.knobs(r.slots[slot].kind, r.slots[slot].variant)
+    if knob < k.len() && knob < r.slots[slot].vals.len() { r.slots[slot].vals[knob] = k[knob].def.to_f64() }
+}
+
+/// Makes a loaded rig safe to use whatever the file said.
+pub fn Rig.sanitize(mut r: Rig) {
+    while r.slots.len() < bloodstream.dsp.SLOTS { r.slots.push(Pedal {}) }
+    r.slots.truncate(bloodstream.dsp.SLOTS)
+    r.master_db = std.num.clamp(r.master_db, 0.0 - 60.0, 12.0)
+    r.input_db = std.num.clamp(r.input_db, 0.0 - 24.0, 24.0)
+    for s in 0..r.slots.len() {
+        let kind = r.slots[s].kind
+        if kind > bloodstream.pedals.KINDS { r.slots[s] = Pedal {}; continue }
+        if kind == 0 { continue }
+        if r.slots[s].variant >= bloodstream.pedals.variants(kind).len() { r.slots[s].variant = 0 }
+        let v = r.slots[s].variant
+        let ks = bloodstream.pedals.knobs(kind, v)
+        if r.slots[s].vals.len() != ks.len() { r.slots[s].vals = defaults(kind, v) }
+        for i in 0..ks.len() {
+            r.slots[s].vals[i] = std.num.clamp(r.slots[s].vals[i], ks[i].lo.to_f64(), ks[i].hi.to_f64())
+        }
+    }
+    let order: Vec<u64> = []
+    for s in r.order {
+        if s < r.slots.len() && r.slots[s].kind != 0 && !order.contains(s) { order.push(s) }
+    }
+    for s in 0..r.slots.len() {
+        if r.slots[s].kind != 0 && !order.contains(s) { order.push(s) }
+    }
+    r.order = move order
+}
+
+/// Writes the header and slot records of the control block. `gens` marks slots whose impulse
+/// response was replaced; the caller fills those in after the records.
+pub fn Rig.write_ctl(r: Rig, mut ctl: [f32], version: u64, gens: [u64], live: bool) {
+    ctl[bloodstream.dsp.C_COUNT] = r.order.len().to_f32()
+    for i in 0..r.order.len() { ctl[bloodstream.dsp.C_ORDER + i] = r.order[i].to_f32() }
+    ctl[bloodstream.dsp.C_VERSION] = version.to_f32()
+    ctl[bloodstream.dsp.C_MASTER] = std.f32.pow(10.0, r.master_db.to_f32() / 20.0)
+    ctl[bloodstream.dsp.C_INPUT] = std.f32.pow(10.0, r.input_db.to_f32() / 20.0)
+    ctl[bloodstream.dsp.C_LIVE] = if live { 1.0 } else { 0.0 }
+    for s in 0..r.slots.len() {
+        let c = bloodstream.dsp.C_SLOT + s * bloodstream.dsp.C_STRIDE
+        ctl[c] = r.slots[s].kind.to_f32()
+        ctl[c + 1] = r.slots[s].variant.to_f32()
+        ctl[c + 2] = if r.slots[s].on { 1.0 } else { 0.0 }
+        ctl[c + 3] = gens[s].to_f32()
+        for k in 0..r.slots[s].vals.len() { ctl[c + 4 + k] = r.slots[s].vals[k].to_f32() }
+    }
+}
+
+test "moving a pedal keeps the others in order" {
+    let r = Rig.empty()
+    for k in 1..=4u64 { let _ = r.add(k) }
+    r.move_to(0, 2)
+    assert r.order == [1, 2, 0, 3]
+    r.move_to(3, 0)
+    assert r.order == [3, 1, 2, 0]
+}
+
+test "a full board refuses another pedal and a freed slot is reused" {
+    let r = Rig.empty()
+    for _ in 0..12u64 { assert r.add(1).is_some() }
+    assert r.add(2).is_none()
+    r.remove(5)
+    assert r.order.len() == 11
+    assert r.add(2) == .Some(5)
+}
+
+test "rigs survive a JSON round trip and bad files are repaired" {
+    let r = Rig.starter()
+    r.move_to(1, 4)
+    let back = std.json.decode<Rig>(std.json.encode(r))?
+    assert back.order == r.order
+    assert back.slots[2].vals == r.slots[2].vals
+    back.order = [0, 0, 99]
+    back.slots[0].variant = 77
+    back.slots[1].vals = [9999.0, 9999.0]
+    back.sanitize()
+    assert back.order.len() == 10
+    assert back.slots[0].variant == 0
+    assert back.slots[1].vals[0] == 24.0
+}

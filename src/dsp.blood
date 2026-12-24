@@ -1,0 +1,716 @@
+/// The signal chain. Everything here runs on the audio thread: it works only on slices the host
+/// lends it, so it cannot allocate, lock or block. All state lives in one `[f32]` arena `m`.
+namespace bloodstream.dsp
+
+pub const SLOTS: u64 = 12
+pub const KNOBS: u64 = 8
+
+// Control block, written by the board: header, one record per slot, one impulse response per slot.
+pub const C_COUNT: u64 = 0
+pub const C_ORDER: u64 = 1
+pub const C_VERSION: u64 = 16
+pub const C_MASTER: u64 = 17
+pub const C_LIVE: u64 = 18
+pub const C_INPUT: u64 = 19
+pub const C_SLOT: u64 = 32
+/// Slot record: kind, variant, on, generation, then the knob values.
+pub const C_STRIDE: u64 = 12
+pub const C_IR: u64 = 176
+pub const IR_TAPS: u64 = 2048
+pub const CTL_LEN: u64 = 24752
+
+// Arena: globals, the control values in force, work buffers, then a region per slot.
+const FADE: u64 = 0
+const VERSION: u64 = 1
+const MASTER: u64 = 2
+const LIMIT: u64 = 3
+const LIVE: u64 = 4
+const INPUT: u64 = 5
+const COUNT: u64 = 8
+const ORDER: u64 = 9
+const WET: u64 = 32
+const KIND: u64 = 48
+const VARIANT: u64 = 64
+const GEN: u64 = 80
+const PAR: u64 = 128
+const WL: u64 = 256
+const WR: u64 = 320
+const DL: u64 = 384
+const DR: u64 = 448
+const IR: u64 = 1024
+const SLOT0: u64 = 32768
+const SLOT_LEN: u64 = 524288
+pub const MEM_LEN: u64 = 6324224
+/// Knobs and filters update once per block of this many samples.
+const BLOCK: u64 = 32
+
+// Inside a slot: per-channel scalars, then sample buffers.
+const CH: u64 = 256
+const BUF: u64 = 1024
+
+pub const TEL_IN: u64 = 0
+pub const TEL_OUT_L: u64 = 1
+pub const TEL_OUT_R: u64 = 2
+pub const TEL_LIMIT: u64 = 3
+
+const PI: f32 = 3.1415927
+
+@derive(Copy)
+@repr(C, nopad)
+pub struct ProcessAbi { priv tag: u8 }
+
+@c_fn("bs_process")
+pub fn process_cb(mut m: [f32], ctl: [f32], input: [f32], mut l: [f32], mut r: [f32], mut tel: [f32], sr: f32) -> u64 {
+    process(mut m, ctl, input, mut l, mut r, mut tel, sr)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn process(mut m: [f32], ctl: [f32], input: [f32], mut l: [f32], mut r: [f32], mut tel: [f32], sr: f32) -> u64 {
+    let at: u64 = 0
+    while at < input.len() {
+        let n = std.num.min(BLOCK, input.len() - at)
+        block(mut m, ctl, input, mut l, mut r, mut tel, at, n, sr)
+        at += n
+    }
+    0u64
+}
+
+fn block(mut m: [f32], ctl: [f32], input: [f32], mut l: [f32], mut r: [f32], mut tel: [f32], at: u64, n: u64, sr: f32) {
+    let dt = n.to_f32() / sr
+    // A new chain, variant or impulse response waits until the output has faded out.
+    let changed = m[VERSION] != ctl[C_VERSION]
+    let fade0 = m[FADE]
+    if changed && fade0 <= 0.0 { adopt(mut m, ctl) }
+    let fade_to: f32 = if m[VERSION] == ctl[C_VERSION] { 1.0 } else { 0.0 }
+    let fade1 = toward(fade0, fade_to, dt / 0.006)
+    m[FADE] = fade1
+
+    let ease = 1.0 - std.f32.exp(0.0 - dt / 0.015)
+    for s in 0..SLOTS {
+        let c = C_SLOT + s * C_STRIDE
+        if m[KIND + s] == ctl[c] && m[VARIANT + s] == ctl[c + 1] {
+            for k in 0..KNOBS {
+                let p = PAR + s * KNOBS + k
+                m[p] = m[p] + (ctl[c + 4 + k] - m[p]) * ease
+            }
+        }
+    }
+    let gin0 = m[INPUT]
+    let gin1 = gin0 + (ctl[C_INPUT] - gin0) * ease
+    m[INPUT] = gin1
+
+    let peak: f32 = 0.0
+    for i in 0..n {
+        let x = input[at + i]
+        let x = if std.f32.is_finite(x) { x } else { 0.0 }
+        peak = std.f32.max(peak, std.f32.abs(x))
+        let y = x * (gin0 + (gin1 - gin0) * i.to_f32() / n.to_f32())
+        m[WL + i] = y
+        m[WR + i] = y
+    }
+    let fall = std.f32.exp(0.0 - dt / 0.25)
+    tel[TEL_IN] = std.f32.max(peak, tel[TEL_IN] * fall)
+
+    let stereo = false
+    let count = m[COUNT].to_u64()
+    for i in 0..count {
+        let s = m[ORDER + i].to_u64()
+        stereo = run_slot(mut m, s, ctl[C_SLOT + s * C_STRIDE + 2], n, stereo, sr)
+    }
+
+    let g0 = m[MASTER] * fade0 * m[LIVE]
+    m[MASTER] = m[MASTER] + (ctl[C_MASTER] - m[MASTER]) * ease
+    m[LIVE] = toward(m[LIVE], ctl[C_LIVE], dt / 0.03)
+    let g1 = m[MASTER] * fade1 * m[LIVE]
+    let release = std.f32.exp(0.0 - 1.0 / (0.08 * sr))
+    let env = m[LIMIT]
+    let bad = false
+    let pl: f32 = 0.0
+    let pr: f32 = 0.0
+    for i in 0..n {
+        let g = g0 + (g1 - g0) * i.to_f32() / n.to_f32()
+        let a = m[WL + i] * g
+        let b = if stereo { m[WR + i] * g } else { a }
+        if !std.f32.is_finite(a) || !std.f32.is_finite(b) { bad = true; a = 0.0; b = 0.0 }
+        // Instant-attack peak limiter: output never passes CEILING.
+        env = std.f32.max(std.f32.max(std.f32.abs(a), std.f32.abs(b)), env * release)
+        let lim: f32 = if env > CEILING { CEILING / env } else { 1.0 }
+        l[at + i] = a * lim
+        r[at + i] = b * lim
+        pl = std.f32.max(pl, std.f32.abs(a * lim))
+        pr = std.f32.max(pr, std.f32.abs(b * lim))
+    }
+    m[LIMIT] = env
+    tel[TEL_OUT_L] = std.f32.max(pl, tel[TEL_OUT_L] * fall)
+    tel[TEL_OUT_R] = std.f32.max(pr, tel[TEL_OUT_R] * fall)
+    tel[TEL_LIMIT] = if env > CEILING { CEILING / env } else { 1.0 }
+    if bad {
+        // Something blew up: silence, and rebuild every slot from clean state.
+        m[LIMIT] = 0.0
+        m[FADE] = 0.0
+        m[VERSION] = 0.0 - 1.0
+        for s in 0..SLOTS { m[KIND + s] = 0.0 }
+    }
+}
+
+const CEILING: f32 = 0.89
+
+fn toward(x: f32, target: f32, step: f32) -> f32 {
+    if x < target { std.f32.min(x + step, target) } else { std.f32.max(x - step, target) }
+}
+
+/// Takes the new chain while silent. Slots that did not change keep their state, so a reordered
+/// delay keeps its repeats.
+fn adopt(mut m: [f32], ctl: [f32]) {
+    m[VERSION] = ctl[C_VERSION]
+    m[COUNT] = ctl[C_COUNT]
+    for i in 0..SLOTS { m[ORDER + i] = ctl[C_ORDER + i] }
+    for s in 0..SLOTS {
+        let c = C_SLOT + s * C_STRIDE
+        if m[KIND + s] == ctl[c] && m[VARIANT + s] == ctl[c + 1] && m[GEN + s] == ctl[c + 3] { continue }
+        m[KIND + s] = ctl[c]
+        m[VARIANT + s] = ctl[c + 1]
+        m[GEN + s] = ctl[c + 3]
+        m[WET + s] = ctl[c + 2]
+        for k in 0..KNOBS { m[PAR + s * KNOBS + k] = ctl[c + 4 + k] }
+        let kind = ctl[c].to_u64()
+        let base = SLOT0 + s * SLOT_LEN
+        // Delay lines are not cleared: they track how much they have written.
+        let clear = if kind == bloodstream.pedals.REVERB { REVERB_LEN } else { BUF + 2 * IR_TAPS * 2 }
+        for i in 0..clear { m[base + i] = 0.0 }
+        if kind == bloodstream.pedals.CAB {
+            for i in 0..IR_TAPS { m[IR + s * IR_TAPS + i] = ctl[C_IR + s * IR_TAPS + i] }
+        }
+    }
+}
+
+/// Runs one pedal over the work buffers and crossfades with the untouched signal when bypassed.
+fn run_slot(mut m: [f32], s: u64, on: f32, n: u64, stereo: bool, sr: f32) -> bool {
+    let kind = m[KIND + s].to_u64()
+    if kind == 0 { return stereo }
+    let wet0 = m[WET + s]
+    let wet1 = toward(wet0, on, n.to_f32() / sr / 0.012)
+    m[WET + s] = wet1
+    let b = SLOT0 + s * SLOT_LEN
+    let p = PAR + s * KNOBS
+    let v = m[VARIANT + s].to_u64()
+    let widens = kind == bloodstream.pedals.DELAY || kind == bloodstream.pedals.REVERB || kind == bloodstream.pedals.CHORUS
+    if wet0 == 0.0 && wet1 == 0.0 { return stereo }
+    for i in 0..n {
+        m[DL + i] = m[WL + i]
+        m[DR + i] = m[WR + i]
+    }
+    if kind == bloodstream.pedals.DELAY {
+        delay(mut m, b, p, v, n, sr)
+    } else if kind == bloodstream.pedals.REVERB {
+        reverb(mut m, b, p, v, n, sr)
+    } else if kind == bloodstream.pedals.CHORUS {
+        chorus(mut m, b, p, v, n, sr)
+    } else {
+        mono(mut m, b, s, p, kind, v, WL, n, sr)
+        if stereo {
+            mono(mut m, b + CH, s, p, kind, v, WR, n, sr)
+        } else {
+            for i in 0..n { m[WR + i] = m[WL + i] }
+        }
+    }
+    if wet0 < 1.0 || wet1 < 1.0 {
+        for i in 0..n {
+            let w = wet0 + (wet1 - wet0) * i.to_f32() / n.to_f32()
+            m[WL + i] = m[DL + i] + (m[WL + i] - m[DL + i]) * w
+            m[WR + i] = m[DR + i] + (m[WR + i] - m[DR + i]) * w
+        }
+    }
+    stereo || widens
+}
+
+fn mono(mut m: [f32], st: u64, s: u64, p: u64, kind: u64, v: u64, w: u64, n: u64, sr: f32) {
+    match kind {
+        1 => boost(mut m, st, p, v, w, n, sr),
+        2 => drive(mut m, st, p, v, w, n, sr),
+        3 => distortion(mut m, st, p, v, w, n, sr),
+        4 => eq(mut m, st, p, v, w, n, sr),
+        7 => amp(mut m, st, p, v, w, n, sr),
+        8 => cab(mut m, st, s, p, w, n, sr),
+        9 => { if v == bloodstream.pedals.TUNER_MUTE { for i in 0..n { m[w + i] = 0.0 } } },
+        _ => {},
+    }
+}
+
+// --- Filters: trapezoidal state-variable, stable while their knobs move ---
+
+@derive(Copy)
+struct Svf { a1: f32, a2: f32, a3: f32, m0: f32, m1: f32, m2: f32 }
+
+fn svf(g: f32, k: f32, m0: f32, m1: f32, m2: f32) -> Svf {
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    Svf { a1, a2: g * a1, a3: g * g * a1, m0, m1, m2 }
+}
+fn warp(f: f32, sr: f32) -> f32 { std.f32.tan(PI * std.f32.min(f, sr * 0.45) / sr) }
+fn lowpass(f: f32, sr: f32) -> Svf { svf(warp(f, sr), 1.4142, 0.0, 0.0, 1.0) }
+fn highpass(f: f32, sr: f32) -> Svf { svf(warp(f, sr), 1.4142, 1.0, 0.0 - 1.4142, 0.0 - 1.0) }
+fn bell(f: f32, db: f32, q: f32, sr: f32) -> Svf {
+    let a = std.f32.pow(10.0, db / 40.0)
+    let k = 1.0 / (q * a)
+    svf(warp(f, sr), k, 1.0, k * (a * a - 1.0), 0.0)
+}
+fn low_shelf(f: f32, db: f32, sr: f32) -> Svf {
+    let a = std.f32.pow(10.0, db / 40.0)
+    svf(warp(f, sr) / std.f32.sqrt(a), 1.4142, 1.0, 1.4142 * (a - 1.0), a * a - 1.0)
+}
+fn high_shelf(f: f32, db: f32, sr: f32) -> Svf {
+    let a = std.f32.pow(10.0, db / 40.0)
+    svf(warp(f, sr) * std.f32.sqrt(a), 1.4142, a * a, 1.4142 * (1.0 - a) * a, 1.0 - a * a)
+}
+
+@inline
+fn tick(mut m: [f32], st: u64, c: Svf, x: f32) -> f32 {
+    let i1 = m[st]
+    let i2 = m[st + 1]
+    let v3 = x - i2
+    let v1 = c.a1 * i1 + c.a2 * v3
+    let v2 = i2 + c.a2 * i1 + c.a3 * v3
+    m[st] = 2.0 * v1 - i1
+    m[st + 1] = 2.0 * v2 - i2
+    c.m0 * x + c.m1 * v1 + c.m2 * v2
+}
+
+fn filter(mut m: [f32], st: u64, c: Svf, w: u64, n: u64) {
+    for i in 0..n { m[w + i] = tick(mut m, st, c, m[w + i]) }
+}
+fn gain(mut m: [f32], db: f32, w: u64, n: u64) {
+    let g = std.f32.pow(10.0, db / 20.0)
+    for i in 0..n { m[w + i] = m[w + i] * g }
+}
+
+// --- Oversampled waveshaping ---
+
+/// Polyphase half-band allpass branches (about 70 dB of rejection).
+const HA: [f32; 4] = [0.07711508, 0.48207063, 0.79682047, 0.94125143]
+const HB: [f32; 4] = [0.26596853, 0.66510415, 0.88410155, 0.98200541]
+
+@inline
+fn allpass4(mut m: [f32], st: u64, c: [f32; 4], x: f32) -> f32 {
+    let y = x
+    for k in 0..4u64 {
+        let z = m[st + k * 2]
+        let out = z + (y - m[st + k * 2 + 1]) * c[k]
+        m[st + k * 2] = y
+        m[st + k * 2 + 1] = out
+        y = out
+    }
+    y
+}
+
+@inline
+fn soft(x: f32) -> f32 {
+    let c = std.f32.max(0.0 - 3.0, std.f32.min(3.0, x))
+    c * (27.0 + c * c) / (27.0 + 9.0 * c * c)
+}
+
+const SH_SOFT: u64 = 0
+const SH_CLEAR: u64 = 1
+const SH_ASYM: u64 = 2
+const SH_HARD: u64 = 3
+const SH_METAL: u64 = 4
+const SH_FUZZ: u64 = 5
+const SH_AMP: u64 = 6
+
+/// Transfer curves. `g` is the drive as linear gain; output stays near -1..1.
+@inline
+fn shape(mut m: [f32], st: u64, kind: u64, g: f32, hp: f32, x: f32) -> f32 {
+    match kind {
+        0 => soft(g * x),
+        1 => 0.6 * x + 0.7 * soft(g * x),
+        2 => soft(g * x + 0.35) - 0.3365,
+        3 => std.f32.max(0.0 - 1.0, std.f32.min(1.0, g * x)),
+        4 => {
+            let a = soft(g * x)
+            soft(6.0 * a)
+        },
+        5 => {
+            let y = g * x
+            if y > 0.0 { soft(1.5 * y) } else { 0.55 * soft(y * 2.5) }
+        },
+        _ => {
+            // Two cascaded tube-like stages with a coupling high-pass between them.
+            let a = soft(std.f32.sqrt(g) * x * 1.5 + 0.2) - 0.1974
+            m[st] = m[st] + (a - m[st]) * hp
+            soft(std.f32.sqrt(g) * (a - m[st]) * 1.2 - 0.15) + 0.1489
+        },
+    }
+}
+
+/// Shapes the buffer at 4x, 2x or 1x, whichever puts the inner rate near 192 kHz.
+/// Uses 72 state cells.
+fn clip(mut m: [f32], st: u64, kind: u64, g: f32, w: u64, n: u64, sr: f32) {
+    let four = sr < 60000.0
+    let two = sr < 120000.0
+    let rate: f32 = if four { sr * 4.0 } else if two { sr * 2.0 } else { sr }
+    let hp = 1.0 - std.f32.exp(0.0 - 2.0 * PI * 90.0 / rate)
+    for i in 0..n {
+        let x = m[w + i]
+        m[w + i] = if two {
+            let a = allpass4(mut m, st, HA, x)
+            let b = allpass4(mut m, st + 8, HB, x)
+            if four {
+                a = pair(mut m, st, kind, g, hp, a)
+                b = pair(mut m, st, kind, g, hp, b)
+            } else {
+                a = shape(mut m, st + 64, kind, g, hp, a)
+                b = shape(mut m, st + 64, kind, g, hp, b)
+            }
+            join(mut m, st + 16, a, b)
+        } else { shape(mut m, st + 64, kind, g, hp, x) }
+    }
+}
+
+@inline
+fn join(mut m: [f32], st: u64, a: f32, b: f32) -> f32 {
+    // `b` is the newer sample. The older one is already the one-sample delay of the B branch.
+    let newer = allpass4(mut m, st, HA, b)
+    0.5 * (newer + allpass4(mut m, st + 8, HB, a))
+}
+
+@inline
+fn pair(mut m: [f32], st: u64, kind: u64, g: f32, hp: f32, x: f32) -> f32 {
+    let a = allpass4(mut m, st + 80, HA, x)
+    let b = allpass4(mut m, st + 88, HB, x)
+    let sa = shape(mut m, st + 64, kind, g, hp, a)
+    let sb = shape(mut m, st + 64, kind, g, hp, b)
+    join(mut m, st + 96, sa, sb)
+}
+
+// --- Pedals. Filter state sits at st+0..; the waveshaper's at st+64.. ---
+
+const NL: u64 = 64
+
+fn boost(mut m: [f32], st: u64, p: u64, v: u64, w: u64, n: u64, sr: f32) {
+    let tilt = (m[p + 1] - 0.5) * 16.0
+    match v {
+        0 => {},
+        1 => {
+            filter(mut m, st, highpass(320.0, sr), w, n)
+            filter(mut m, st + 2, high_shelf(1200.0, 7.0, sr), w, n)
+            gain(mut m, 3.0, w, n)
+        },
+        _ => filter(mut m, st, bell(850.0, 7.0, 0.7, sr), w, n),
+    }
+    filter(mut m, st + 4, high_shelf(1400.0, tilt, sr), w, n)
+    gain(mut m, m[p], w, n)
+}
+
+fn drive(mut m: [f32], st: u64, p: u64, v: u64, w: u64, n: u64, sr: f32) {
+    let d = m[p]
+    let tone = m[p + 1]
+    let trim: f32 = match v {
+        0 => {
+            filter(mut m, st, highpass(240.0, sr), w, n)
+            filter(mut m, st + 2, bell(740.0, 6.0, 0.6, sr), w, n)
+            clip(mut m, st + NL, SH_SOFT, std.f32.pow(10.0, (8.0 + 34.0 * d) / 20.0), w, n, sr)
+            0.0 - 10.0 - 4.0 * d
+        },
+        1 => {
+            filter(mut m, st, highpass(60.0, sr), w, n)
+            clip(mut m, st + NL, SH_CLEAR, std.f32.pow(10.0, (4.0 + 28.0 * d) / 20.0), w, n, sr)
+            0.0 - 8.0 - 7.0 * d
+        },
+        _ => {
+            filter(mut m, st, highpass(120.0, sr), w, n)
+            filter(mut m, st + 2, bell(500.0, 3.0, 0.5, sr), w, n)
+            clip(mut m, st + NL, SH_ASYM, std.f32.pow(10.0, (6.0 + 34.0 * d) / 20.0), w, n, sr)
+            0.0 - 11.0 - 5.0 * d
+        },
+    }
+    filter(mut m, st + 4, highpass(30.0, sr), w, n)
+    filter(mut m, st + 6, lowpass(900.0 * std.f32.pow(9.0, tone), sr), w, n)
+    gain(mut m, m[p + 2] + trim, w, n)
+}
+
+fn distortion(mut m: [f32], st: u64, p: u64, v: u64, w: u64, n: u64, sr: f32) {
+    let d = m[p]
+    let tone = m[p + 1]
+    let trim: f32 = match v {
+        0 => {
+            filter(mut m, st, highpass(110.0, sr), w, n)
+            clip(mut m, st + NL, SH_HARD, std.f32.pow(10.0, (16.0 + 36.0 * d) / 20.0), w, n, sr)
+            0.0 - 19.0
+        },
+        1 => {
+            filter(mut m, st, highpass(160.0, sr), w, n)
+            filter(mut m, st + 2, bell(1100.0, 6.0, 0.7, sr), w, n)
+            clip(mut m, st + NL, SH_METAL, std.f32.pow(10.0, (14.0 + 38.0 * d) / 20.0), w, n, sr)
+            filter(mut m, st + 8, bell(650.0, 0.0 - 11.0, 0.7, sr), w, n)
+            filter(mut m, st + 10, low_shelf(140.0, 6.0, sr), w, n)
+            0.0 - 21.5
+        },
+        _ => {
+            filter(mut m, st, lowpass(3500.0, sr), w, n)
+            clip(mut m, st + NL, SH_FUZZ, std.f32.pow(10.0, (22.0 + 36.0 * d) / 20.0), w, n, sr)
+            0.0 - 18.0
+        },
+    }
+    filter(mut m, st + 4, highpass(30.0, sr), w, n)
+    filter(mut m, st + 6, lowpass(1100.0 * std.f32.pow(9.0, tone), sr), w, n)
+    gain(mut m, m[p + 2] + trim, w, n)
+}
+
+const GRAPHIC: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0]
+
+fn eq(mut m: [f32], st: u64, p: u64, v: u64, w: u64, n: u64, sr: f32) {
+    match v {
+        0 => {
+            filter(mut m, st, low_shelf(180.0, m[p], sr), w, n)
+            filter(mut m, st + 2, bell(750.0, m[p + 1], 0.7, sr), w, n)
+            filter(mut m, st + 4, high_shelf(2800.0, m[p + 2], sr), w, n)
+            gain(mut m, m[p + 3], w, n)
+        },
+        1 => {
+            for k in 0..7u64 { filter(mut m, st + k * 2, bell(GRAPHIC[k], m[p + k], 1.3, sr), w, n) }
+            gain(mut m, m[p + 7], w, n)
+        },
+        _ => {
+            filter(mut m, st, bell(m[p], m[p + 1], m[p + 2], sr), w, n)
+            filter(mut m, st + 2, bell(m[p + 3], m[p + 4], m[p + 5], sr), w, n)
+        },
+    }
+}
+
+fn amp(mut m: [f32], st: u64, p: u64, v: u64, w: u64, n: u64, sr: f32) {
+    let g = m[p]
+    let (lo_db, hi_db, tight, bright, trim) = match v {
+        0 => (0.0f32, 26.0f32, 50.0f32, 4.0f32, 0.0f32 - 11.0),
+        1 => (14.0f32, 34.0f32, 90.0f32, 3.0f32, 0.0f32 - 18.0),
+        _ => (26.0f32, 36.0f32, 150.0f32, 2.0f32, 0.0f32 - 19.0),
+    }
+    filter(mut m, st, highpass(tight, sr), w, n)
+    filter(mut m, st + 2, high_shelf(1500.0, bright, sr), w, n)
+    clip(mut m, st + NL, SH_AMP, std.f32.pow(10.0, (lo_db + hi_db * g) / 20.0), w, n, sr)
+    filter(mut m, st + 4, highpass(25.0, sr), w, n)
+    // Tone stack: passive stacks scoop the mids, so noon is not flat.
+    filter(mut m, st + 6, low_shelf(130.0, (m[p + 1] - 0.5) * 20.0, sr), w, n)
+    filter(mut m, st + 8, bell(550.0, (m[p + 2] - 0.65) * 18.0, 0.6, sr), w, n)
+    filter(mut m, st + 10, high_shelf(2200.0, (m[p + 3] - 0.5) * 20.0, sr), w, n)
+    filter(mut m, st + 12, bell(3800.0, m[p + 4] * 9.0, 0.7, sr), w, n)
+    gain(mut m, m[p + 5] + trim, w, n)
+}
+
+/// Direct convolution with the slot's impulse response, eight taps at a time. The history is
+/// written twice so every window is contiguous.
+fn cab(mut m: [f32], st: u64, s: u64, p: u64, w: u64, n: u64, sr: f32) {
+    let base = SLOT0 + s * SLOT_LEN
+    let hist = if st == base { base + BUF } else { base + BUF + 2 * IR_TAPS }
+    let pos = m[st + 32].to_u64()
+    let ir = IR + s * IR_TAPS
+    for i in 0..n {
+        // History runs newest-first, so it lines up with the impulse response.
+        pos = if pos == 0 { IR_TAPS - 1 } else { pos - 1 }
+        m[hist + pos] = m[w + i]
+        m[hist + pos + IR_TAPS] = m[w + i]
+        let a = std.simd.f32x8.splat(0.0)
+        let b = std.simd.f32x8.splat(0.0)
+        let k: u64 = 0
+        while k < IR_TAPS {
+            a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(m, hist + pos + k), std.simd.f32x8.load_slice(m, ir + k), a)
+            b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(m, hist + pos + k + 8), std.simd.f32x8.load_slice(m, ir + k + 8), b)
+            k += 16
+        }
+        m[w + i] = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a, b))
+    }
+    m[st + 32] = pos.to_f32()
+    filter(mut m, st, highpass(m[p], sr), w, n)
+    filter(mut m, st + 2, lowpass(m[p + 1], sr), w, n)
+    gain(mut m, m[p + 2], w, n)
+}
+
+// --- Delay ---
+
+const LINE: u64 = 230400
+
+/// Reads `d` samples back with cubic interpolation. `written` hides samples from an older pedal.
+@inline
+fn read_line(m: [f32], line: u64, pos: u64, written: f32, d: f32) -> f32 {
+    if d + 3.0 > written { return 0.0 }
+    let whole = std.f32.floor(d)
+    let t = d - whole
+    let i = pos + LINE - whole.to_u64()
+    let y0 = m[line + (i + 1) % LINE]
+    let y1 = m[line + i % LINE]
+    let y2 = m[line + (i - 1) % LINE]
+    let y3 = m[line + (i - 2) % LINE]
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * t + c2) * t + c1) * t + y1
+}
+
+fn delay(mut m: [f32], b: u64, p: u64, v: u64, n: u64, sr: f32) {
+    let ll = b + BUF
+    let lr = ll + LINE
+    let want = std.f32.min(m[p] * 0.001 * sr, LINE.to_f32() - 4096.0)
+    if m[b + 2] == 0.0 { m[b + 2] = want }
+    let glide = 1.0 - std.f32.exp(0.0 - 1.0 / (0.12 * sr))
+    let fb = m[p + 1]
+    let mix = m[p + 2]
+    let top: f32 = match v { 0 => 14000.0, 1 => 3800.0, _ => 6500.0 }
+    let bottom: f32 = match v { 0 => 30.0, 1 => 90.0, _ => 70.0 }
+    let lp = lowpass(top * std.f32.pow(4.0, m[p + 3] - 0.6), sr)
+    let hp = highpass(bottom, sr)
+    // Tape wanders twice: slow wow and faster flutter.
+    let depth = m[p + 4] * sr * (if v == 2 { 0.0012f32 } else { 0.0006f32 })
+    let wow = 2.0 * PI * (if v == 2 { 0.9f32 } else { 0.5f32 }) / sr
+    let flutter = 2.0 * PI * 6.3 / sr
+    let pos = m[b].to_u64()
+    let written = m[b + 1]
+    let time = m[b + 2]
+    let ph = m[b + 3]
+    let ph2 = m[b + 4]
+    for i in 0..n {
+        time += (want - time) * glide
+        ph += wow
+        if ph > 2.0 * PI { ph -= 2.0 * PI }
+        ph2 += flutter
+        if ph2 > 2.0 * PI { ph2 -= 2.0 * PI }
+        let wob = depth * (1.0 + std.f32.sin(ph)) + (if v == 2 { depth * 0.12 * (1.0 + std.f32.sin(ph2)) } else { 0.0f32 })
+        let wob2 = depth * (1.0 + std.f32.cos(ph))
+        let a = read_line(m, ll, pos, written, time + wob)
+        let c = read_line(m, lr, pos, written, time + wob2)
+        let xl = m[WL + i]
+        let xr = m[WR + i]
+        // Digital repeats bounce between the sides; the others stay put.
+        let il = if v == 0 { 0.5 * (xl + xr) + c * fb } else { xl + a * fb }
+        let ir = if v == 0 { a } else { xr + c * fb }
+        let il = tick(mut m, b + 12, hp, tick(mut m, b + 8, lp, il))
+        let ir = tick(mut m, b + 14, hp, tick(mut m, b + 10, lp, ir))
+        m[ll + pos] = if v == 0 { il } else { soft(il) }
+        m[lr + pos] = if v == 0 { ir } else { soft(ir) }
+        pos = if pos + 1 == LINE { 0 } else { pos + 1 }
+        written = std.f32.min(written + 1.0, LINE.to_f32())
+        m[WL + i] = xl + a * mix
+        m[WR + i] = xr + c * mix
+    }
+    m[b] = pos.to_f32()
+    m[b + 1] = written
+    m[b + 2] = time
+    m[b + 3] = ph
+    m[b + 4] = ph2
+}
+
+// --- Chorus: short delays whose length sways, which bends the pitch up and down ---
+
+fn chorus(mut m: [f32], b: u64, p: u64, v: u64, n: u64, sr: f32) {
+    let ll = b + BUF
+    let lr = ll + LINE
+    let vibrato = v == bloodstream.pedals.CHORUS_VIBRATO
+    let rate = m[p]
+    // Limit the sway at fast rates, or the same depth would bend much further out of tune.
+    let bend: f32 = if vibrato { 0.03 } else { 0.016 }
+    let sway = m[p + 1] * std.f32.min(0.0045, bend / (2.0 * PI * rate)) * sr
+    let centre: f32 = (if vibrato { 0.0065f32 } else { 0.011f32 }) * sr
+    let voices: u64 = if v == 1 { 3 } else { 1 }
+    let lp = lowpass(1800.0 * std.f32.pow(8.0, m[p + 2]), sr)
+    let mix: f32 = if vibrato { 1.0 } else { m[p + 3] }
+    let dry: f32 = if vibrato { 0.0 } else { 1.0 - 0.15 * mix }
+    let wet: f32 = if vibrato { 1.0 } else if v == 1 { 0.62 * mix } else { 0.95 * mix }
+    let step = 2.0 * PI * rate / sr
+    let pos = m[b].to_u64()
+    let written = m[b + 1]
+    let ph = m[b + 3]
+    for i in 0..n {
+        ph += step
+        if ph > 2.0 * PI { ph -= 2.0 * PI }
+        let xl = m[WL + i]
+        let xr = m[WR + i]
+        m[ll + pos] = xl
+        m[lr + pos] = xr
+        written = std.f32.min(written + 1.0, LINE.to_f32())
+        let a: f32 = 0.0
+        let c: f32 = 0.0
+        for k in 0..voices {
+            // Voices sit a third of a turn apart; the right side sways a quarter turn behind.
+            let turn = ph + k.to_f32() * 2.0944
+            let base = centre * (1.0 + 0.35 * k.to_f32())
+            a += read_line(m, ll, pos, written, base + sway * std.f32.sin(turn))
+            c += read_line(m, lr, pos, written, base + sway * (if vibrato { std.f32.sin(turn) } else { std.f32.cos(turn) }))
+        }
+        m[WL + i] = xl * dry + tick(mut m, b + 8, lp, a) * wet
+        m[WR + i] = xr * dry + tick(mut m, b + 10, lp, c) * wet
+        pos = if pos + 1 == LINE { 0 } else { pos + 1 }
+    }
+    m[b] = pos.to_f32()
+    m[b + 1] = written
+    m[b + 3] = ph
+}
+
+// --- Reverb: input diffusion into an eight-line feedback network ---
+
+const RV_LINE: u64 = 24576
+const RV_AP: u64 = 4096
+const RV_PRE: u64 = 24576
+/// Scalars, pre-delay, four diffusers, eight lines.
+const REVERB_LEN: u64 = 238592
+const RV_MS: [f32; 8] = [31.7, 37.1, 41.9, 47.3, 53.9, 61.3, 67.1, 73.7]
+const AP_MS: [f32; 4] = [4.77, 3.59, 12.73, 9.31]
+const CHIRP: u64 = 48
+
+fn reverb(mut m: [f32], b: u64, p: u64, v: u64, n: u64, sr: f32) {
+    let size: f32 = match v { 0 => 0.42, 1 => 0.72, 2 => 0.55, _ => 1.4 }
+    let diffuse: f32 = match v { 0 => 0.55, 1 => 0.72, 2 => 0.35, _ => 0.65 }
+    let top: f32 = match v { 0 => 7000.0, 1 => 11000.0, 2 => 3200.0, _ => 6000.0 }
+    let damp = 1.0 - std.f32.exp(0.0 - 2.0 * PI * std.f32.min(top * std.f32.pow(6.0, m[p + 1] - 0.55), sr * 0.4) / sr)
+    let mix = m[p + 2]
+    let len: [f32; 8] = [0.0; 8]
+    let fbk: [f32; 8] = [0.0; 8]
+    for k in 0..8u64 {
+        len[k] = std.f32.floor(RV_MS[k] * size * 0.001 * sr)
+        fbk[k] = std.f32.pow(10.0, 0.0 - 3.0 * len[k] / (m[p] * sr))
+    }
+    let pre_d = std.num.min((m[p + 3] * 0.001 * sr).to_u64(), RV_PRE - 1)
+    let hp = highpass(if v == 2 { 180.0 } else { 90.0 }, sr)
+    let chirp_step = std.num.max(1u64, (sr / 24000.0).to_u64())
+    let pos = m[b].to_u64()
+    let pre = b + BUF
+    let aps = pre + RV_PRE
+    let lines = aps + 4 * RV_AP
+    for i in 0..n {
+        let xl = m[WL + i]
+        let xr = m[WR + i]
+        m[pre + pos % RV_PRE] = 0.5 * (xl + xr)
+        let x = m[pre + (pos + RV_PRE - pre_d) % RV_PRE]
+        x = tick(mut m, b + 8, hp, x)
+        for k in 0..4u64 {
+            let d = (AP_MS[k] * 0.001 * sr).to_u64()
+            let line = aps + k * RV_AP
+            let old = m[line + (pos + RV_AP - d) % RV_AP]
+            let y = x + old * diffuse
+            m[line + pos % RV_AP] = y
+            x = old - y * diffuse
+        }
+        if v == 2 {
+            // A chain of allpasses delays each pitch differently: the drip of a spring.
+            for k in 0..CHIRP {
+                let z = b + 256 + k * 8
+                let at = pos % chirp_step
+                let y = 0.62 * x + m[z + at]
+                m[z + at] = x - 0.62 * y
+                x = y
+            }
+        }
+        let taps: [f32; 8] = [0.0; 8]
+        let sum: f32 = 0.0
+        for k in 0..8u64 {
+            let t = m[lines + k * RV_LINE + (pos + RV_LINE - len[k].to_u64()) % RV_LINE]
+            m[b + 16 + k] = m[b + 16 + k] + (t - m[b + 16 + k]) * damp
+            taps[k] = m[b + 16 + k] * fbk[k]
+            sum += taps[k]
+        }
+        // Householder mixing keeps the loop lossless, so DECAY alone sets the tail.
+        for k in 0..8u64 { m[lines + k * RV_LINE + pos % RV_LINE] = x + taps[k] - 0.25 * sum }
+        let outl = taps[0] - taps[2] + taps[4] - taps[6]
+        let outr = taps[1] - taps[3] + taps[5] - taps[7]
+        m[WL + i] = xl + outl * mix * 0.6
+        m[WR + i] = xr + outr * mix * 0.6
+        pos = if pos + 1 == 12288 * 1024 { 0 } else { pos + 1 }
+    }
+    m[b] = pos.to_f32()
+}

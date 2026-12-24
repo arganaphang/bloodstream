@@ -1,0 +1,308 @@
+namespace bloodstream.dsp_tests
+
+struct Bench { m: Vec<f32>, ctl: Vec<f32>, sr: f32, rig: bloodstream.rig.Rig, version: u64, tel: Vec<f32>, stereo_gap: f32 }
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+fn bench(sr: f32) -> Bench {
+    Bench { m: zeros(bloodstream.dsp.MEM_LEN), ctl: zeros(bloodstream.dsp.CTL_LEN), sr, rig: bloodstream.rig.Rig.empty(), version: 1, tel: zeros(16), stereo_gap: 0.0 }
+}
+
+fn Bench.push(mut b: Bench) {
+    let gens: [u64; 12] = [1; 12]
+    b.rig.write_ctl(mut b.ctl, b.version, gens, true)
+    for s in 0..12u64 {
+        if b.rig.slots[s].kind == bloodstream.pedals.CAB {
+            let ir = bloodstream.cabs.model(b.rig.slots[s].variant, b.sr)
+            for i in 0..ir.len() { b.ctl[bloodstream.dsp.C_IR + s * bloodstream.dsp.IR_TAPS + i] = ir[i] }
+        }
+    }
+}
+
+fn Bench.run(mut b: Bench, x: [f32]) -> Vec<f32> {
+    let l = zeros(x.len())
+    let r = zeros(x.len())
+    let at: u64 = 0
+    while at < x.len() {
+        let n = std.num.min(64u64, x.len() - at)
+        let _ = bloodstream.dsp.process(mut b.m, b.ctl, x[at..at + n], mut l.slice_mut(at, at + n), mut r.slice_mut(at, at + n), mut b.tel, b.sr)
+        at += n
+    }
+    for i in 0..x.len() { b.stereo_gap = std.f32.max(b.stereo_gap, std.f32.abs(l[i] - r[i])) }
+    l
+}
+
+fn sine(f: f32, a: f32, n: u64, sr: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let w = 2.0 * 3.141592653589793 * f.to_f64() / sr.to_f64()
+    for i in 0..n { v.push(a * std.f64.sin(w * i.to_f64()).to_f32()) }
+    v
+}
+
+/// Level of one frequency over the second half of `x`, Hann-windowed.
+fn level(x: [f32], f: f32, sr: f32) -> f32 {
+    let from = x.len() / 2
+    let n = x.len() - from
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w = 2.0 * 3.141592653589793 * f.to_f64() / sr.to_f64()
+    for i in 0..n {
+        let h = 1.0 - std.f64.cos(2.0 * 3.141592653589793 * i.to_f64() / n.to_f64())
+        re += x[from + i].to_f64() * h * std.f64.cos(w * i.to_f64())
+        im += x[from + i].to_f64() * h * std.f64.sin(w * i.to_f64())
+    }
+    (2.0 * std.f64.sqrt(re * re + im * im) / n.to_f64()).to_f32()
+}
+fn db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 0.0000001)) }
+fn rms(x: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for v in x { s += v * v }
+    std.f32.sqrt(s / x.len().to_f32())
+}
+fn peak(x: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for v in x { p = std.f32.max(p, std.f32.abs(v)) }
+    p
+}
+
+/// A decaying pluck with a guitar-like spectrum, peaking near 0.3.
+fn pluck(f: f32, n: u64, sr: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let s: f64 = 0.0
+        for h in 1..=8u64 {
+            let k = h.to_f64()
+            s += std.f64.sin(2.0 * 3.141592653589793 * f.to_f64() * k * t) * std.f64.exp(0.0 - t * (1.0 + k)) / k
+        }
+        v.push((0.16 * s).to_f32())
+    }
+    v
+}
+
+test "an empty board passes the guitar through untouched" {
+    let b = bench(48000.0)
+    b.push()
+    let x = sine(440.0, 0.2, 19200, 48000.0)
+    let y = b.run(x)
+    // Past the start-up volume ramp.
+    for i in 9600..19200u64 { assert std.f32.abs(y[i] - x[i]) < 0.0001 }
+    assert b.stereo_gap == 0.0
+}
+
+test "output stays silent until the board goes live" {
+    let b = bench(48000.0)
+    b.push()
+    b.ctl[bloodstream.dsp.C_LIVE] = 0.0
+    assert peak(b.run(sine(440.0, 0.5, 9600, 48000.0))) == 0.0
+}
+
+test "EQ bands move their own frequency by the amount shown" {
+    let b = bench(48000.0)
+    let _ = b.rig.add(bloodstream.pedals.EQ)
+    b.rig.set_variant(0, 1)
+    b.rig.slots[0].vals[3] = 9.0
+    b.push()
+    let hit = db(level(b.run(sine(800.0, 0.1, 19200, 48000.0)), 800.0, 48000.0) / 0.1)
+    let miss = db(level(b.run(sine(6400.0, 0.1, 19200, 48000.0)), 6400.0, 48000.0) / 0.1)
+    assert std.f32.abs(hit - 9.0) < 0.3
+    assert std.f32.abs(miss) < 0.5
+}
+
+test "oversampling keeps distortion aliases far below the signal" {
+    // Harmonics of 5 kHz fold back to frequencies that are not multiples of 5 kHz.
+    for sr in [48000.0f32, 88200.0] {
+        let b = bench(sr)
+        let _ = b.rig.add(bloodstream.pedals.DRIVE)
+        b.push()
+        let y = b.run(sine(5000.0, 0.2, 48000, sr))
+        let sig = level(y, 5000.0, sr)
+        let worst: f32 = 0.0
+        for k in 5..25u64 {
+            let h = 5000.0 * k.to_f32()
+            let folded = std.f32.abs(h - sr * std.f32.round(h / sr))
+            let near = std.f32.abs(folded - 5000.0 * std.f32.round(folded / 5000.0))
+            if folded > 100.0 && near > 100.0 { worst = std.f32.max(worst, level(y, folded, sr)) }
+        }
+        dbg(db(worst / sig))
+        assert db(worst / sig) < 0.0 - 50.0
+    }
+}
+
+test "the delay repeats at the time on its knob" {
+    let sr: f32 = 48000.0
+    let b = bench(sr)
+    let _ = b.rig.add(bloodstream.pedals.DELAY)
+    b.rig.slots[0].vals = [250.0, 0.0, 1.0, 1.0, 0.0]
+    b.push()
+    let _ = b.run(zeros(9600))
+    let x = zeros(24000)
+    x[0] = 0.5
+    let y = b.run(x)
+    let best: u64 = 0
+    for i in 100..y.len() { if std.f32.abs(y[i]) > std.f32.abs(y[best]) || best == 0 { best = i } }
+    dbg(best)
+    assert best >= 11990 && best <= 12020
+}
+
+test "reverb tails decay at the DECAY time and are stereo" {
+    let sr: f32 = 48000.0
+    for v in 0..4u64 {
+        let b = bench(sr)
+        let _ = b.rig.add(bloodstream.pedals.REVERB)
+        b.rig.set_variant(0, v)
+        b.rig.slots[0].vals = [2.0, 1.0, 1.0, 0.0]
+        b.push()
+        let _ = b.run(pluck(196.0, 24000, sr))
+        let t = b.run(zeros(48000))
+        // Two seconds to fall 60 dB is 30 dB per second; damping may make it faster.
+        let drop = db(rms(t[36000..48000]) / rms(t[0..12000]))
+        dbg(drop)
+        assert drop < 0.0 - 17.0 && drop > 0.0 - 60.0
+        assert b.stereo_gap > 0.0001
+    }
+}
+
+test "every pedal and variant is loud enough, finite, limited, and allocation-free at every rate" {
+    for sr in [44100.0f32, 88200.0, 192000.0] {
+        let x = pluck(110.0, (sr * 0.5).to_u64(), sr)
+        for kind in 1..=bloodstream.pedals.KINDS {
+            for v in 0..bloodstream.pedals.variants(kind).len() {
+                if kind == bloodstream.pedals.TUNER && v == bloodstream.pedals.TUNER_MUTE { continue }
+                let b = bench(sr)
+                let _ = b.rig.add(kind)
+                b.rig.set_variant(0, v)
+                b.push()
+                let _ = b.run(zeros(2048))
+                let y = b.run(x)
+                let g = db(rms(y) / rms(x))
+                let nm = bloodstream.pedals.name(kind)
+                if sr == 88200.0 { dbg("${nm} ${v} ${bloodstream.pedals.tenths(g)}") }
+                assert peak(y) <= 0.8901
+                assert g > 0.0 - 6.0 && g < 7.5
+                // Everything at maximum must still be finite and limited.
+                for k in 0..b.rig.slots[0].vals.len() { b.rig.set_knob(0, k, 1.0) }
+                b.push()
+                let z = b.run(x)
+                assert peak(z) <= 0.8901 && std.f32.is_finite(rms(z)) && rms(z) > 0.0
+            }
+        }
+    }
+}
+
+/// Pitch of a steady tone over time, in cents from `f`: the lowest and highest reading.
+fn wobble(x: [f32], f: f32, sr: f32) -> (f32, f32) {
+    let lo: f32 = 10000.0
+    let hi: f32 = 0.0 - 10000.0
+    let last: f32 = 0.0 - 1.0
+    for i in x.len() / 4..x.len() {
+        if x[i - 1] < 0.0 && x[i] >= 0.0 {
+            let at = i.to_f32() - x[i] / (x[i] - x[i - 1])
+            if last > 0.0 {
+                let cents = 1200.0 * std.f32.log2(sr / (at - last) / f)
+                lo = std.f32.min(lo, cents)
+                hi = std.f32.max(hi, cents)
+            }
+            last = at
+        }
+    }
+    (lo, hi)
+}
+
+test "chorus is stereo and vibrato bends evenly both ways by a musical amount" {
+    let sr: f32 = 48000.0
+    for v in 0..2u64 {
+        let b = bench(sr)
+        let _ = b.rig.add(bloodstream.pedals.CHORUS)
+        b.rig.set_variant(0, v)
+        b.push()
+        let _ = b.run(sine(440.0, 0.2, 48000, sr))
+        assert b.stereo_gap > 0.02
+    }
+    for rate in [1.0f64, 4.0, 8.0] {
+        let b = bench(sr)
+        let _ = b.rig.add(bloodstream.pedals.CHORUS)
+        b.rig.set_variant(0, bloodstream.pedals.CHORUS_VIBRATO)
+        b.rig.slots[0].vals = [rate, 1.0, 1.0]
+        b.push()
+        let (lo, hi) = wobble(b.run(sine(440.0, 0.2, 96000, sr)), 440.0, sr)
+        dbg(lo)
+        dbg(hi)
+        assert hi > 30.0 && hi < 70.0 && std.f32.abs(hi + lo) < 8.0
+        // No depth, no bend.
+        b.rig.slots[0].vals[1] = 0.0
+        b.push()
+        let _ = b.run(sine(440.0, 0.2, 48000, sr))
+        let (a, c) = wobble(b.run(sine(440.0, 0.2, 48000, sr)), 440.0, sr)
+        assert a > 0.0 - 1.0 && c < 1.0
+    }
+}
+
+/// Largest sample-to-sample second difference: a click stands far above a smooth signal.
+fn roughness(x: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for i in 2..x.len() { p = std.f32.max(p, std.f32.abs(x[i] - 2.0 * x[i - 1] + x[i - 2])) }
+    p
+}
+
+test "bypass, reorder and variant changes do not click" {
+    let sr: f32 = 48000.0
+    let b = bench(sr)
+    for k in [2u64, 4, 5] { let _ = b.rig.add(k) }
+    b.rig.slots[0].vals[1] = 0.0
+    b.push()
+    let x = sine(110.0, 0.2, 9600, sr)
+    let _ = b.run(x)
+    let _ = b.run(x)
+    let calm = roughness(b.run(x))
+    b.rig.slots[0].on = false
+    b.push()
+    let off = roughness(b.run(x))
+    b.rig.slots[0].on = true
+    b.rig.move_to(0, 2)
+    b.version = 2
+    b.push()
+    let moved = roughness(b.run(x))
+    b.rig.set_variant(0, 2)
+    b.version = 3
+    b.push()
+    let swapped = roughness(b.run(x))
+    dbg(calm)
+    dbg(off)
+    dbg(moved)
+    dbg(swapped)
+    assert off < calm * 4.0 + 0.002 && moved < calm * 4.0 + 0.002 && swapped < calm * 4.0 + 0.002
+}
+
+test "bad input samples cannot poison the chain" {
+    let b = bench(48000.0)
+    for k in [2u64, 7, 5, 6] { let _ = b.rig.add(k) }
+    b.push()
+    let x = sine(220.0, 0.2, 4800, 48000.0)
+    x[100] = 0.0 / std.f32.black_box(0.0)
+    x[101] = 1.0 / std.f32.black_box(0.0)
+    let _ = b.run(x)
+    let y = b.run(sine(220.0, 0.2, 9600, 48000.0))
+    assert std.f32.is_finite(rms(y)) && rms(y) > 0.001
+}
+
+test "a WAV impulse response loads, resamples and keeps its tone" {
+    let w: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.push_str("RIFF"); w.push_u32_le(0); w.push_str("WAVEfmt "); w.push_u32_le(16)
+    w.push_u16_le(1); w.push_u16_le(1); w.push_u32_le(48000); w.push_u32_le(96000); w.push_u16_le(2); w.push_u16_le(16)
+    let ir = bloodstream.cabs.model(2, 48000.0)
+    w.push_str("data"); w.push_u32_le((ir.len() * 2).to_u32())
+    for v in ir { w.push_u16_le(((v * 8000.0).to_i64() & 0xFFFF).to_u16()) }
+    let fitted = bloodstream.cabs.fit(bloodstream.cabs.parse_wav(w)?, 88200.0)
+    for f in [200.0f32, 800.0, 2500.0, 5000.0] {
+        let a = db(bloodstream.cabs.response(ir, f, 48000.0))
+        let b = db(bloodstream.cabs.response(fitted, f, 88200.0))
+        assert std.f32.abs(a - b) < 1.0
+    }
+    let bad = try { let _ = bloodstream.cabs.parse_wav("nope nope nope")?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}

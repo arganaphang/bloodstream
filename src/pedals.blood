@@ -1,0 +1,136 @@
+/// The pedal catalogue: what each pedal is called, its variants and its knobs. The engine and the
+/// board both read this table, so a knob's range is written down once.
+namespace bloodstream.pedals
+
+pub const BOOST: u64 = 1
+pub const DRIVE: u64 = 2
+pub const DIST: u64 = 3
+pub const EQ: u64 = 4
+pub const DELAY: u64 = 5
+pub const REVERB: u64 = 6
+pub const AMP: u64 = 7
+pub const CAB: u64 = 8
+pub const TUNER: u64 = 9
+/// Saved presets store these numbers, so new pedals go at the end.
+pub const CHORUS: u64 = 10
+pub const KINDS: u64 = 10
+
+pub const CAB_USER: u64 = 3
+pub const TUNER_MUTE: u64 = 1
+pub const CHORUS_VIBRATO: u64 = 2
+
+@derive(Copy, Eq)
+pub enum Unit { Percent, Db, Hz, Ms, Seconds, Ratio }
+
+/// One knob. `log` spaces the travel evenly in octaves.
+pub struct Knob {
+    name: str
+    lo: f32
+    hi: f32
+    def: f32
+    unit: Unit
+    log: bool = false
+}
+
+pub fn Knob.value(k: Knob, t: f32) -> f32 {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    if k.log { k.lo * std.f32.pow(k.hi / k.lo, u) } else { k.lo + (k.hi - k.lo) * u }
+}
+
+pub fn Knob.travel(k: Knob, value: f32) -> f32 {
+    let v = std.f32.clamp(value, k.lo, k.hi)
+    if k.log { std.f32.ln(v / k.lo) / std.f32.ln(k.hi / k.lo) } else { (v - k.lo) / (k.hi - k.lo) }
+}
+
+priv fn pct(name: str, def: f32) -> Knob { Knob { name: name.clone(), lo: 0.0, hi: 1.0, def, unit: .Percent } }
+priv fn db(name: str, range: f32, def: f32) -> Knob { Knob { name: name.clone(), lo: 0.0 - range, hi: range, def, unit: .Db } }
+priv fn hz(name: str, lo: f32, hi: f32, def: f32) -> Knob { Knob { name: name.clone(), lo, hi, def, unit: .Hz, log: true } }
+
+pub fn name(kind: u64) -> str {
+    match kind {
+        1 => "BOOSTER", 2 => "OVERDRIVE", 3 => "DISTORTION", 4 => "EQ", 5 => "DELAY",
+        6 => "REVERB", 7 => "AMP", 8 => "CAB", 9 => "TUNER", 10 => "CHORUS", _ => "",
+    }
+}
+
+pub fn variants(kind: u64) -> Vec<str> {
+    match kind {
+        1 => ["CLEAN", "TREBLE", "MID PUSH"],
+        2 => ["GREEN", "CLEAR", "BLUES"],
+        3 => ["HARD CLIP", "SCOOP", "FUZZ"],
+        4 => ["3 BAND", "GRAPHIC", "PARAM"],
+        5 => ["DIGITAL", "ANALOG", "TAPE"],
+        6 => ["ROOM", "PLATE", "SPRING", "HALL"],
+        7 => ["CLEAN", "CRUNCH", "HI GAIN"],
+        8 => ["1X12", "2X12", "4X12", "USER IR"],
+        9 => ["THRU", "MUTE"],
+        10 => ["CLASSIC", "ENSEMBLE", "VIBRATO"],
+        _ => [],
+    }
+}
+
+pub fn knobs(kind: u64, variant: u64) -> Vec<Knob> {
+    match kind {
+        1 => [Knob { name: "BOOST", lo: 0.0, hi: 24.0, def: 6.0, unit: .Db }, pct("TONE", 0.5)],
+        2 => [pct("DRIVE", 0.45), pct("TONE", 0.5), db("LEVEL", 18.0, 0.0)],
+        3 => [pct("DIST", 0.5), pct("TONE", 0.5), db("LEVEL", 18.0, 0.0)],
+        4 => if variant == 0 {
+            [db("BASS", 15.0, 0.0), db("MID", 15.0, 0.0), db("TREBLE", 15.0, 0.0), db("LEVEL", 12.0, 0.0)]
+        } else if variant == 1 {
+            [db("100", 12.0, 0.0), db("200", 12.0, 0.0), db("400", 12.0, 0.0), db("800", 12.0, 0.0),
+             db("1K6", 12.0, 0.0), db("3K2", 12.0, 0.0), db("6K4", 12.0, 0.0), db("LVL", 12.0, 0.0)]
+        } else {
+            [hz("FREQ1", 60.0, 1500.0, 300.0), db("GAIN1", 15.0, 0.0), Knob { name: "Q1", lo: 0.3, hi: 8.0, def: 1.0, unit: .Ratio, log: true },
+             hz("FREQ2", 500.0, 10000.0, 2500.0), db("GAIN2", 15.0, 0.0), Knob { name: "Q2", lo: 0.3, hi: 8.0, def: 1.0, unit: .Ratio, log: true }]
+        },
+        5 => [Knob { name: "TIME", lo: 40.0, hi: 1000.0, def: 380.0, unit: .Ms, log: true },
+              Knob { name: "REPEAT", lo: 0.0, hi: 0.95, def: 0.35, unit: .Percent }, pct("MIX", 0.3), pct("TONE", 0.6), pct("MOD", 0.2)],
+        6 => [Knob { name: "DECAY", lo: 0.3, hi: 10.0, def: 1.8, unit: .Seconds, log: true }, pct("TONE", 0.55), pct("MIX", 0.25),
+              Knob { name: "PRE", lo: 0.0, hi: 120.0, def: 10.0, unit: .Ms }],
+        7 => [pct("GAIN", 0.45), pct("BASS", 0.5), pct("MID", 0.5), pct("TREBLE", 0.5), pct("PRES", 0.4), db("MASTER", 18.0, 0.0)],
+        8 => [hz("LOCUT", 20.0, 400.0, 70.0), hz("HICUT", 2000.0, 16000.0, 7500.0), db("LEVEL", 18.0, 0.0)],
+        9 => [Knob { name: "A4", lo: 430.0, hi: 450.0, def: 440.0, unit: .Hz }],
+        10 => {
+            let rate = Knob { name: "RATE", lo: 0.1, hi: 8.0, def: if variant == CHORUS_VIBRATO { 4.0 } else { 0.8 }, unit: .Hz, log: true }
+            // Vibrato is the wobble alone, so it has nothing to mix.
+            if variant == CHORUS_VIBRATO { [rate, pct("DEPTH", 0.5), pct("TONE", 0.7)] } else { [rate, pct("DEPTH", 0.5), pct("TONE", 0.7), pct("MIX", 0.5)] }
+        },
+        _ => [],
+    }
+}
+
+/// A knob's value the way the board prints it.
+pub fn show(k: Knob, v: f32) -> str {
+    match k.unit {
+        .Percent => "${std.f32.round(v / k.hi * 100.0).to_i64()}",
+        .Db => "${tenths(v)}DB",
+        .Hz => if v >= 1000.0 && k.log { "${tenths(v / 1000.0)}KHZ" } else if v < 20.0 { "${tenths(v)}HZ" } else { "${std.f32.round(v).to_i64()}HZ" },
+        .Ms => "${std.f32.round(v).to_i64()}MS",
+        .Seconds => "${tenths(v)}S",
+        .Ratio => tenths(v),
+    }
+}
+
+/// One decimal place, keeping the sign for values between -1 and 0.
+pub fn tenths(v: f32) -> str {
+    let n = std.f32.round(v * 10.0).to_i64()
+    let a = if n < 0 { 0 - n } else { n }
+    let sign = if n < 0 { "-" } else { "" }
+    "${sign}${a / 10}.${a % 10}"
+}
+
+test "knob travel and value are inverses" {
+    for kind in 1..=KINDS {
+        for v in 0..variants(kind).len() {
+            for k in knobs(kind, v) {
+                assert k.def >= k.lo && k.def <= k.hi
+                assert std.f32.abs(k.value(k.travel(k.def)) - k.def) <= 0.001 * k.hi
+            }
+        }
+    }
+}
+
+test "values print with sign and unit" {
+    assert show(db("X", 12.0, 0.0), 0.0 - 0.5) == "-0.5DB"
+    assert show(hz("X", 100.0, 9000.0, 200.0), 2500.0) == "2.5KHZ"
+}

@@ -1,0 +1,870 @@
+/// The board: its state, where everything sits, what a click does and how it is drawn.
+/// Nothing here touches the system; `Todo` tells the main loop what to do next.
+namespace bloodstream.board
+
+const PW: i64 = 98
+const PH: i64 = 150
+pub const PRESETS: u64 = 20
+/// The add buttons, left to right, in the order pedals usually sit in a chain.
+const SHELF: [u64; 10] = [1, 2, 3, 4, 10, 5, 6, 7, 8, 9]
+const SHELF_STEP: i64 = 43
+const SHELF_W: i64 = 41
+pub const BUFFERS: [u64; 5] = [32, 64, 128, 256, 512]
+
+@derive(Copy, Eq)
+pub enum Hit {
+    Nothing, Knob { slot: u64, knob: u64 }, Foot { slot: u64 }, Prev { slot: u64 }, Next { slot: u64 }, Remove { slot: u64 },
+    Body { slot: u64, pos: u64 }, Add { kind: u64 }, Live, InMenu, OutMenu, Channel, Buffer, Item { ix: u64 },
+    PresetPrev, PresetNext, Save, Input, Master,
+}
+
+@derive(Copy, Eq)
+pub enum Drag {
+    Idle, Knob { slot: u64, knob: u64, from: f32, y: i64 }, Pedal { slot: u64, pos: u64, dx: i64, dy: i64, moved: bool }, Input, Master,
+}
+
+@derive(Copy, Eq)
+pub enum Menu { Closed, In, Out }
+
+pub struct Device { name: str, inputs: u64, outputs: u64 }
+
+/// Work for the main loop, set by input handling and cleared once done.
+@derive(Copy)
+pub struct Todo { knobs: bool = false, chain: bool = false, restart: bool = false, channel: bool = false, save: bool = false, load: bool = false, pick_ir: Option<u64> = Option.None }
+
+@derive(Copy)
+pub struct Meters { input: f32 = 0.0, left: f32 = 0.0, right: f32 = 0.0, limit: f32 = 1.0, load: f32 = 0.0 }
+
+pub struct Board {
+    rig: bloodstream.rig.Rig
+    lay: Layout = Layout {}
+    devices: Vec<Device> = []
+    in_ix: u64 = 0
+    out_ix: u64 = 0
+    channel: u64 = 0
+    frames: u64 = 64
+    rate: u64 = 48000
+    latency_ms: f32 = 0.0
+    running: bool = false
+    live: bool = false
+    preset: u64 = 0
+    note: str = ""
+    warn: bool = false
+    meters: Meters = Meters {}
+    pitch: Option<bloodstream.tuner.Pitch> = Option.None
+    hover: Hit = Hit.Nothing
+    drag: Drag = Drag.Idle
+    menu: Menu = Menu.Closed
+    mx: i64 = 0
+    my: i64 = 0
+    todo: Todo = Todo {}
+    dirty: bool = true
+}
+
+pub fn Board.say(mut b: Board, text: str, warn: bool) { b.note = text.clone(); b.warn = warn; b.dirty = true }
+
+// --- Layout ---
+
+/// Where the parts of the board go for one window size. All in art pixels.
+@derive(Copy, Eq)
+pub struct Layout {
+    w: i64 = 640
+    h: i64 = 400
+    cols: i64 = 6
+    /// Top left of the first pedal.
+    x: i64 = 11
+    y: i64 = 42
+    /// Height of the top bar and start of the bottom one.
+    top: i64 = 36
+    bar: i64 = 356
+    /// Shift of the device controls, the right-hand group and the presets from their wide places.
+    cx: i64 = 0
+    cy: i64 = 0
+    rx: i64 = 0
+    px: i64 = 0
+    py: i64 = 0
+    /// Drawn so small that the window's own buttons would cover the big logo.
+    tight: bool = false
+}
+
+/// Picks the pedal grid, and stacked or single-row bars, that let everything be drawn largest in
+/// `dw` by `dh` device pixels. Returns device pixels per art pixel too.
+pub fn Layout.fit(dw: f32, dh: f32) -> (Layout, f32) {
+    let slots = bloodstream.dsp.SLOTS.to_i64()
+    let best: f32 = 0.0
+    let cols: i64 = 6
+    let stacked = false
+    for c in 1..=slots {
+        for narrow in [false, true] {
+            let need_w = std.num.max(if narrow { 448i64 } else { 640 }, 16 + c * 104)
+            let need_h = 84 + (if narrow { 52i64 } else { 0 }) + (slots + c - 1) / c * 158
+            let s = std.f32.min(dw / need_w.to_f32(), dh / need_h.to_f32())
+            if s > best * 1.001 { best = s; cols = c; stacked = narrow }
+        }
+    }
+    // Whole numbers are the crispest, so settle on one when it is close below.
+    let whole = std.f32.floor(best)
+    if whole >= 1.0 && best < whole * 1.04 { best = whole }
+    let scale = std.f32.max(best, 0.25)
+    let w = std.num.max(1i64, std.f32.ceil(dw / scale - 0.001).to_i64())
+    let h = std.num.max(1i64, std.f32.ceil(dh / scale - 0.001).to_i64())
+    let top: i64 = if stacked { 68 } else { 36 }
+    let bar = h - (if stacked { 64 } else { 44 })
+    let rows = (slots + cols - 1) / cols
+    let l = Layout {
+        w, h, cols, top, bar,
+        x: (w - cols * 104 + 6) / 2,
+        y: top + (bar - top - rows * 158 + 8) / 2,
+        cx: if stacked { 0 - 141 } else { 0 },
+        cy: if stacked { 32 } else { 0 },
+        rx: w - 640,
+        px: if stacked { 0 - 435 } else { w - 640 },
+        py: if stacked { 38 } else { 0 },
+    }
+    (l, scale)
+}
+
+@derive(Copy)
+struct At { x: i64, y: i64, r: i64 }
+
+fn Layout.pedal(l: Layout, pos: u64) -> (i64, i64) { (l.x + pos.to_i64() % l.cols * 104, l.y + pos.to_i64() / l.cols * 158) }
+
+fn sliders(kind: u64, variant: u64) -> bool { kind == bloodstream.pedals.EQ && variant == 1 }
+
+/// Knob centre and radius relative to the pedal.
+fn knob_at(kind: u64, n: u64, i: u64) -> At {
+    let k = i.to_i64()
+    if kind == bloodstream.pedals.TUNER { return At { x: 49, y: 92, r: 8 } }
+    match n {
+        1 => At { x: 49, y: 50, r: 12 },
+        2 => At { x: 28 + k * 42, y: 50, r: 11 },
+        3 => At { x: 18 + k * 31, y: 50, r: 10 },
+        4 => At { x: 28 + (k % 2) * 42, y: 43 + k / 2 * 34, r: 8 },
+        5 => if k < 3 { At { x: 18 + k * 31, y: 43, r: 8 } } else { At { x: 33 + (k - 3) * 31, y: 77, r: 8 } },
+        _ => At { x: 18 + (k % 3) * 31, y: 43 + k / 3 * 34, r: 8 },
+    }
+}
+
+fn inside(x: i64, y: i64, rx: i64, ry: i64, w: i64, h: i64) -> bool { x >= rx && y >= ry && x < rx + w && y < ry + h }
+
+const IN_X: i64 = 152
+const OUT_X: i64 = 340
+const GAIN_X: i64 = 152
+const MASTER_X: i64 = 262
+const SLIDE_W: i64 = 104
+
+fn Board.choices(b: Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.devices.len() {
+        let ok = if b.menu is .In { b.devices[i].inputs > 0 } else { b.devices[i].outputs > 0 }
+        if ok { out.push(i) }
+    }
+    out
+}
+
+pub fn Board.hit(b: Board, x: i64, y: i64) -> Hit {
+    if !(b.menu is .Closed) {
+        let left = b.lay.cx + (if b.menu is .In { IN_X } else { OUT_X })
+        let y = y - b.lay.cy
+        let n = b.choices().len().to_i64()
+        if inside(x, y, left, 18, 190, n * 11 + 4) { return Hit.Item { ix: std.num.clamp((y - 20) / 11, 0i64, n - 1).to_u64() } }
+        return .Nothing
+    }
+    if y < b.lay.top {
+        if inside(x - b.lay.rx, y, 583, 5, 46, 27) { return .Live }
+        let x = x - b.lay.cx
+        let y = y - b.lay.cy
+        if inside(x, y, IN_X, 4, 150, 13) { return .InMenu }
+        if inside(x, y, 304, 4, 32, 13) { return .Channel }
+        if inside(x, y, OUT_X, 4, 150, 13) { return .OutMenu }
+        if inside(x, y, GAIN_X, 19, SLIDE_W, 13) { return .Input }
+        if inside(x, y, MASTER_X, 19, SLIDE_W, 13) { return .Master }
+        if inside(x, y, 372, 19, 44, 13) { return .Buffer }
+        return .Nothing
+    }
+    if y >= b.lay.bar {
+        for k in 0..bloodstream.pedals.KINDS {
+            if inside(x, y, 11 + k.to_i64() * SHELF_STEP, b.lay.bar + 4, SHELF_W, 34) { return Hit.Add { kind: SHELF[k] } }
+        }
+        let x = x - b.lay.px
+        let y = y - b.lay.py
+        if inside(x, y, 446, b.lay.bar + 4, 14, 14) { return .PresetPrev }
+        if inside(x, y, 540, b.lay.bar + 4, 14, 14) { return .PresetNext }
+        if inside(x, y, 560, b.lay.bar + 4, 69, 14) { return .Save }
+        return .Nothing
+    }
+    for pos in 0..b.rig.order.len() {
+        let (px, py) = b.lay.pedal(pos)
+        if !inside(x, y, px, py, PW, PH) { continue }
+        let s = b.rig.order[pos]
+        let rx = x - px
+        let ry = y - py
+        if inside(rx, ry, 86, 2, 10, 10) { return Hit.Remove { slot: s } }
+        if inside(rx, ry, 4, 15, 45, 12) { return Hit.Prev { slot: s } }
+        if inside(rx, ry, 49, 15, 45, 12) { return Hit.Next { slot: s } }
+        if inside(rx, ry, 35, 114, 28, 30) { return Hit.Foot { slot: s } }
+        let kind = b.rig.slots[s].kind
+        let n = b.rig.slots[s].vals.len()
+        for i in 0..n {
+            if sliders(kind, b.rig.slots[s].variant) {
+                if inside(rx, ry, 5 + i.to_i64() * 11, 32, 11, 62) { return Hit.Knob { slot: s, knob: i } }
+            } else {
+                let k = knob_at(kind, n, i)
+                let dx = rx - k.x
+                let dy = ry - k.y
+                if dx * dx + dy * dy <= (k.r + 4) * (k.r + 4) { return Hit.Knob { slot: s, knob: i } }
+            }
+        }
+        return Hit.Body { slot: s, pos }
+    }
+    .Nothing
+}
+
+/// Which chain position the pointer is over, for dropping a pedal.
+fn Board.drop_pos(b: Board) -> u64 {
+    let n = b.rig.order.len().to_i64()
+    let col = std.num.clamp((b.mx - b.lay.x + 3) / 104, 0i64, b.lay.cols - 1)
+    let row = std.num.clamp((b.my - b.lay.y) / 158, 0i64, bloodstream.dsp.SLOTS.to_i64() / b.lay.cols)
+    std.num.min(row * b.lay.cols + col, n - 1).to_u64()
+}
+
+fn Board.travel(b: Board, slot: u64, knob: u64) -> f32 {
+    let ks = bloodstream.pedals.knobs(b.rig.slots[slot].kind, b.rig.slots[slot].variant)
+    if knob >= ks.len() || knob >= b.rig.slots[slot].vals.len() { return 0.0 }
+    ks[knob].travel(b.rig.slots[slot].vals[knob].to_f32())
+}
+
+// --- Input ---
+
+fn slide(x: i64, left: i64, lo: f64, hi: f64) -> f64 {
+    let t = std.num.clamp((x - left - 34).to_f64() / 66.0, 0.0, 1.0)
+    let v = lo + (hi - lo) * t
+    // Snap to 0 dB so unity is easy to find.
+    if v > 0.0 - 0.7 && v < 0.7 { 0.0 } else { v }
+}
+
+pub fn Board.down(mut b: Board, x: i64, y: i64, clicks: u32) {
+    b.mx = x
+    b.my = y
+    b.dirty = true
+    let h = b.hit(x, y)
+    b.hover = h
+    if !(b.menu is .Closed) {
+        if h is .Item(ix) {
+            let pick = b.choices()[ix]
+            if b.menu is .In {
+                b.in_ix = pick
+                b.channel = 0
+                // An interface that can also play is the best output: one clock, least delay.
+                if b.devices[pick].outputs > 0 { b.out_ix = pick }
+            } else { b.out_ix = pick }
+            b.live = false
+            b.todo.restart = true
+        }
+        b.menu = .Closed
+        return
+    }
+    match h {
+        .Knob { slot, knob } => {
+            if clicks >= 2 {
+                b.rig.reset_knob(slot, knob)
+                b.drag = .Idle
+            } else {
+                b.drag = Drag.Knob { slot, knob, from: b.travel(slot, knob), y }
+            }
+            b.todo.knobs = true
+        },
+        .Foot { slot } => { b.rig.slots[slot].on = !b.rig.slots[slot].on; b.todo.knobs = true },
+        .Prev { slot } => b.cycle(slot, false),
+        .Next { slot } => b.cycle(slot, true),
+        .Remove { slot } => { b.rig.remove(slot); b.todo.chain = true },
+        .Body { slot, pos } => {
+            let (px, py) = b.lay.pedal(pos)
+            b.drag = Drag.Pedal { slot, pos, dx: x - px, dy: y - py, moved: false }
+        },
+        .Add { kind } => {
+            if b.rig.add(kind) is .Some(_) { b.todo.chain = true } else { b.say("BOARD IS FULL", true) }
+        },
+        .Live => { if b.running { b.live = !b.live; b.todo.knobs = true } else { b.todo.restart = true } },
+        .InMenu => b.menu = .In,
+        .OutMenu => b.menu = .Out,
+        .Channel => {
+            let n = if b.in_ix < b.devices.len() { std.num.max(1u64, b.devices[b.in_ix].inputs) } else { 1 }
+            b.channel = (b.channel + 1) % n
+            b.todo.channel = true
+        },
+        .Buffer => {
+            let next: u64 = BUFFERS[0]
+            for i in 0..4u64 { if BUFFERS[i] == b.frames { next = BUFFERS[i + 1] } }
+            b.frames = next
+            b.todo.restart = true
+        },
+        .PresetPrev => { b.preset = (b.preset + PRESETS - 1) % PRESETS; b.todo.load = true },
+        .PresetNext => { b.preset = (b.preset + 1) % PRESETS; b.todo.load = true },
+        .Save => b.todo.save = true,
+        .Input => { b.drag = .Input; b.move_to(x, y, false) },
+        .Master => { b.drag = .Master; b.move_to(x, y, false) },
+        _ => {},
+    }
+}
+
+fn Board.cycle(mut b: Board, slot: u64, forward: bool) {
+    let kind = b.rig.slots[slot].kind
+    let n = bloodstream.pedals.variants(kind).len()
+    let v = b.rig.slots[slot].variant
+    let next = if forward { (v + 1) % n } else { (v + n - 1) % n }
+    b.rig.set_variant(slot, next)
+    b.todo.chain = true
+    if kind == bloodstream.pedals.CAB && next == bloodstream.pedals.CAB_USER && b.rig.slots[slot].ir_path.is_empty() { b.todo.pick_ir = .Some(slot) }
+}
+
+pub fn Board.move_to(mut b: Board, x: i64, y: i64, fine: bool) {
+    b.mx = x
+    b.my = y
+    match b.drag {
+        .Idle => {
+            let h = b.hit(x, y)
+            if h != b.hover { b.hover = h; b.dirty = true }
+        },
+        .Knob { slot, knob, from, y: y0 } => {
+            let span: f32 = if fine { 400.0 } else { 80.0 }
+            let t = std.f32.clamp(from + (y0 - y).to_f32() / span, 0.0, 1.0)
+            b.rig.set_knob(slot, knob, t)
+            // Re-anchor, so turning back from the end responds at once.
+            b.drag = Drag.Knob { slot, knob, from: t, y }
+            b.todo.knobs = true
+            b.dirty = true
+        },
+        .Pedal { slot, pos, dx, dy, moved } => {
+            let (px, py) = b.lay.pedal(pos)
+            let far = moved || std.num.max(x - dx - px, px - x + dx) + std.num.max(y - dy - py, py - y + dy) > 3
+            b.drag = Drag.Pedal { slot, pos, dx, dy, moved: far }
+            b.dirty = true
+        },
+        .Input => { b.rig.input_db = slide(x - b.lay.cx, GAIN_X, 0.0 - 24.0, 24.0); b.todo.knobs = true; b.dirty = true },
+        .Master => { b.rig.master_db = slide(x - b.lay.cx, MASTER_X, 0.0 - 60.0, 12.0); b.todo.knobs = true; b.dirty = true },
+    }
+}
+
+pub fn Board.up(mut b: Board) {
+    if b.drag is .Pedal { slot, pos, moved, .. } {
+        let to = b.drop_pos()
+        if moved && to != pos {
+            b.rig.move_to(pos, to)
+            b.todo.chain = true
+        } else if !moved && b.rig.slots[slot].kind == bloodstream.pedals.CAB && b.rig.slots[slot].variant == bloodstream.pedals.CAB_USER {
+            b.todo.pick_ir = .Some(slot)
+        }
+    }
+    b.drag = .Idle
+    b.hover = b.hit(b.mx, b.my)
+    b.dirty = true
+}
+
+/// Scrolling over a knob nudges it.
+pub fn Board.wheel(mut b: Board, dy: f32, precise: bool) {
+    if b.hover is .Knob { slot, knob } {
+        let step: f32 = if precise { 0.002 } else { 0.02 }
+        b.rig.set_knob(slot, knob, b.travel(slot, knob) - dy * step)
+        b.todo.knobs = true
+        b.dirty = true
+    }
+}
+
+// --- Drawing ---
+
+const INK: u32 = 0xF4EAD8
+const FAINT: u32 = 0x8A8296
+const RED: u32 = 0xFF3B4E
+const PANEL: u32 = 0x262230
+
+fn paint(kind: u64) -> (u32, u32) {
+    match kind {
+        1 => (0xD9A33A, 0xFFF2B8), 2 => (0x3F9B57, 0xC8FFB0), 3 => (0xD5502E, 0xFFD08A), 4 => (0x3C6FC4, 0xBFE4FF),
+        5 => (0x1F8E96, 0xB4FFF2), 6 => (0x7B4FC0, 0xE9C8FF), 7 => (0x3A3038, 0xFFC870), 8 => (0x8A5A34, 0xFFE0A8), 10 => (0xC2487F, 0xFFD2EA),
+        _ => (0x8792A2, 0xF2FAFF),
+    }
+}
+
+/// The stage behind the pedals; drawn once per window size and reused.
+pub fn Layout.backdrop(l: Layout) -> bloodstream.pix.Canvas {
+    let c = bloodstream.pix.Canvas.new(l.w, l.h)
+    for y in 0..l.h {
+        for x in 0..l.w {
+            // Floorboards under a spotlight.
+            let board = (y / 26) % 2
+            let seam = y % 26 == 0 || (x + board * 57) % 114 == 0
+            let grain = (x * 7 + y * 131 + (x / 9) * (y / 26 + 3)) % 23 == 0
+            let dx = (x - l.w / 2) * 320 / l.w
+            let dy = (y - l.h / 2) * 400 / l.h
+            let glow = std.num.clamp(150 - (dx * dx + dy * dy) / 260, 0i64, 159i64)
+            let step = glow / 16 + (if bloodstream.pix.dither(x, y, glow % 16) { 1i64 } else { 0 })
+            let base = bloodstream.pix.mix(0x120E18, 0x3B2A35, (step * 22).to_u32())
+            c.dot(x, y, if seam { bloodstream.pix.dim(base, 110) } else if grain { bloodstream.pix.lit(base, 10) } else { base })
+        }
+    }
+    c.fade(0, 0, l.w, l.top, 0x2E2838, 0x17141E)
+    c.rect(0, l.top, l.w, 1, 0x4A4258)
+    c.rect(0, l.top + 1, l.w, 1, 0x08070B)
+    c.rect(0, l.bar - 2, l.w, 1, 0x08070B)
+    c.rect(0, l.bar - 1, l.w, 1, 0x4A4258)
+    c.fade(0, l.bar, l.w, l.h - l.bar, 0x2E2838, 0x17141E)
+    c
+}
+
+pub fn Board.draw(b: Board, back: bloodstream.pix.Canvas, mut c: bloodstream.pix.Canvas) {
+    for i in 0..c.px.len() { c.px[i] = back.px[i] }
+    b.top_bar(mut c)
+    b.bottom_bar(mut c)
+    let n = b.rig.order.len()
+    let (held, target) = match b.drag {
+        .Pedal { slot, moved, .. } => if moved { (slot, b.drop_pos()) } else { (99u64, 99u64) },
+        _ => (99u64, 99u64),
+    }
+    for pos in n..bloodstream.dsp.SLOTS {
+        let (x, y) = b.lay.pedal(pos)
+        for i in 0..PW { if i % 6 < 3 { c.dot(x + i, y, 0x544858); c.dot(x + i, y + PH - 1, 0x544858) } }
+        for i in 0..PH { if i % 6 < 3 { c.dot(x, y + i, 0x544858); c.dot(x + PW - 1, y + i, 0x544858) } }
+    }
+    // While dragging, show the order the chain would have if dropped now.
+    let shown = b.rig.order.clone()
+    if held != 99 {
+        shown.retain { s => s != held }
+        shown.push(held)
+        let i = n - 1
+        while i > target { shown[i] = shown[i - 1]; i -= 1 }
+        shown[target] = held
+    }
+    for pos in 0..n {
+        let (x, y) = b.lay.pedal(pos)
+        if pos + 1 < n { cable(mut c, x, y, b.lay.x, pos.to_i64() % b.lay.cols == b.lay.cols - 1) }
+        if shown[pos] == held {
+            c.shade(x + 2, y + 2, PW - 4, PH - 4)
+        } else {
+            c.shade(x + 3, y + PH, PW - 2, 3)
+            b.pedal(mut c, shown[pos], x, y)
+        }
+    }
+    if b.drag is .Pedal { slot, dx, dy, moved, .. } {
+        if moved {
+            c.shade(b.mx - dx + 6, b.my - dy + 8, PW, PH)
+            b.pedal(mut c, slot, b.mx - dx, b.my - dy)
+        }
+    }
+    if n == 0 { c.big_mid("CLICK A PEDAL BELOW", b.lay.w / 2, (b.lay.top + b.lay.bar) / 2 - 7, 2, FAINT) }
+    b.popup(mut c)
+}
+
+fn cable(mut c: bloodstream.pix.Canvas, x: i64, y: i64, left: i64, wraps: bool) {
+    if wraps {
+        c.rect(x + 49, y + PH, 3, 4, 0x0A090D)
+        c.rect(left + 49, y + PH + 3, x - left + 1, 3, 0x0A090D)
+        c.rect(left + 49, y + PH + 3, x - left + 1, 1, 0x4C4656)
+        c.rect(left + 49, y + PH + 4, 3, 5, 0x0A090D)
+    } else {
+        c.rect(x + PW - 1, y + 70, 8, 5, 0x0A090D)
+        c.rect(x + PW, y + 71, 6, 1, 0x8E8A98)
+        c.rect(x + PW, y + 73, 6, 1, 0x3A3642)
+    }
+}
+
+fn Board.pedal(b: Board, mut c: bloodstream.pix.Canvas, s: u64, x: i64, y: i64) {
+    let kind = b.rig.slots[s].kind
+    let v = b.rig.slots[s].variant
+    let on = b.rig.slots[s].on
+    let (base, mark) = paint(kind)
+    let body = if on { base } else { bloodstream.pix.mix(base, 0x4A4652, 90) }
+    c.plate(x, y, PW, PH, body)
+    c.fade(x + 2, y + 2, PW - 4, PH - 4, bloodstream.pix.lit(body, 34), bloodstream.pix.dim(body, 84))
+    if kind == bloodstream.pedals.AMP || kind == bloodstream.pedals.CAB { cloth(mut c, x + 2, y + 2, body) }
+    for (sx, sy) in [(5i64, 145i64), (92, 145)] {
+        c.rect(x + sx - 1, y + sy - 1, 3, 3, 0xA9A6B4)
+        c.dot(x + sx, y + sy, 0x3A3742)
+    }
+
+    let name = bloodstream.pedals.name(kind)
+    c.big(name, x + 7, y + 6, 1, bloodstream.pix.dim(body, 170))
+    c.big(name, x + 6, y + 5, 1, INK)
+    let closing = b.hover == Hit.Remove { slot: s }
+    let cross = if kind == bloodstream.pedals.AMP || kind == bloodstream.pedals.CAB { bloodstream.pix.lit(body, 110) } else { bloodstream.pix.dim(body, 120) }
+    for i in 0..5i64 {
+        c.dot(x + 89 + i, y + 5 + i, if closing { 0xFFFFFF } else { cross })
+        c.dot(x + 93 - i, y + 5 + i, if closing { 0xFFFFFF } else { cross })
+    }
+
+    c.well(x + 5, y + 16, PW - 10, 11, 0x14121A)
+    c.small("<", x + 8, y + 19, if (b.hover == Hit.Prev { slot: s }) { 0xFFFFFF } else { mark })
+    c.small(">", x + PW - 11, y + 19, if (b.hover == Hit.Next { slot: s }) { 0xFFFFFF } else { mark })
+    c.small_mid(bloodstream.pedals.variants(kind)[v], x + 49, y + 19, mark)
+
+    if kind == bloodstream.pedals.TUNER { b.tuner(mut c, x, y, on) } else { b.emblem(mut c, s, x, y, body, mark) }
+    b.controls(mut c, s, x, y, body, mark)
+
+    c.lamp(x + 19, y + 129, on, if kind == bloodstream.pedals.TUNER { 0x54FF9A } else { RED })
+    let pressed = b.hover == Hit.Foot { slot: s }
+    footswitch(mut c, x + 49, y + 129, pressed)
+}
+
+fn footswitch(mut c: bloodstream.pix.Canvas, cx: i64, cy: i64, hot: bool) {
+    for r in [13i64, 9] {
+        for yy in 0 - r..=r {
+            for xx in 0 - r..=r {
+                let d = xx * xx + yy * yy
+                if d > r * r { continue }
+                let rim = d > (r - 1) * (r - 1)
+                let tone = std.num.clamp(128 - (xx + yy) * 8, 0i64, 255i64)
+                let step = tone / 64 + (if bloodstream.pix.dither(cx + xx, cy + yy, tone % 64 / 4) { 1i64 } else { 0 })
+                let metal = bloodstream.pix.mix(if r == 13 { 0x3A3842 } else { 0x6C6A78 }, if r == 13 { 0x8C8A98 } else { 0xE8E6F0 }, (step * 60).to_u32())
+                c.dot(cx + xx, cy + yy, if rim { if hot && r == 13 { 0xFFFFFF } else { 0x0C0B10 } } else { metal })
+            }
+        }
+    }
+}
+
+/// Woven grille cloth for the amp and cab.
+fn cloth(mut c: bloodstream.pix.Canvas, x: i64, y: i64, body: u32) {
+    for yy in 0..PH - 4 {
+        for xx in 0..PW - 4 {
+            if (xx + yy) % 4 == 0 || (xx - yy + 400) % 8 == 0 { c.dot(x + xx, y + yy, bloodstream.pix.dim(body, 70)) }
+        }
+    }
+    c.rect(x, y, PW - 4, 12, bloodstream.pix.dim(body, 120))
+}
+
+/// A small screen showing what the pedal does to a wave; speakers for the cab.
+fn Board.emblem(b: Board, mut c: bloodstream.pix.Canvas, s: u64, x: i64, y: i64, body: u32, mark: u32) {
+    let kind = b.rig.slots[s].kind
+    let v = b.rig.slots[s].variant
+    if kind == bloodstream.pedals.CAB {
+        let n = match v { 0 => 1i64, 1 => 2, 2 => 4, _ => 0 }
+        if n == 0 {
+            c.well(x + 8, y + 84, 82, 20, 0x14121A)
+            let shown = "NO FILE"
+            if !b.rig.slots[s].ir_path.is_empty() {
+                let file = file_name(b.rig.slots[s].ir_path)
+                shown = bloodstream.pix.clip_text(file, 76)
+            }
+            c.small_mid(shown, x + 49, y + 88, mark)
+            c.small_mid("CLICK TO LOAD", x + 49, y + 96, FAINT)
+            return
+        }
+        for i in 0..n {
+            let cx = x + 49 + (2 * i - n + 1) * 10
+            for yy in 0 - 9i64..=9 {
+                for xx in 0 - 9i64..=9 {
+                    let d = xx * xx + yy * yy
+                    if d <= 81 { c.dot(cx + xx, y + 94 + yy, if d > 64 { 0x0E0C10 } else if d < 8 { 0x6A6470 } else if bloodstream.pix.dither(xx + 16, yy + 16, d / 5) { 0x3C3640 } else { 0x221E26 }) }
+                }
+            }
+        }
+        return
+    }
+    if kind > bloodstream.pedals.DIST { return }
+    c.well(x + 14, y + 80, 70, 25, 0x14121A)
+    let drive = b.travel(s, 0)
+    let last: i64 = 0
+    for i in 0..66i64 {
+        let w = std.f32.sin(i.to_f32() * 0.285)
+        let g = 0.5 + drive * 5.0
+        let out: f32 = match kind {
+            1 => w * (0.35 + 0.65 * drive),
+            2 => bloodstream.dsp.soft(w * g),
+            _ => if v == 2 { if w > 0.0 { bloodstream.dsp.soft(w * g * 3.0) } else { 0.5 * bloodstream.dsp.soft(w * g * 3.0) } } else { std.f32.clamp(w * g * 2.0, 0.0 - 1.0, 1.0) },
+        }
+        let py = 0 - std.f32.round(out * 9.0).to_i64()
+        let lo = if i == 0 { py } else { std.num.min(py, last) }
+        let hi = if i == 0 { py } else { std.num.max(py, last) }
+        for q in lo..=hi { c.dot(x + 16 + i, y + 92 + q, if b.rig.slots[s].on { mark } else { bloodstream.pix.dim(mark, 150) }) }
+        last = py
+    }
+}
+
+pub fn file_name(p: str) -> str {
+    let from: u64 = 0
+    for i in 0..p.len() { if p.byte(i) == 47 { from = i + 1 } }
+    "${p[from..p.len()]}"
+}
+
+fn Board.controls(b: Board, mut c: bloodstream.pix.Canvas, s: u64, x: i64, y: i64, body: u32, mark: u32) {
+    let kind = b.rig.slots[s].kind
+    let v = b.rig.slots[s].variant
+    let ks = bloodstream.pedals.knobs(kind, v)
+    let focus: Option<u64> = match b.drag {
+        .Knob { slot, knob, .. } => if slot == s { .Some(knob) } else { .None },
+        .Idle => if b.hover is .Knob { slot, knob } { if slot == s { .Some(knob) } else { .None } } else { .None },
+        _ => .None,
+    }
+    let cap = if kind == bloodstream.pedals.AMP { 0xE8D8B0 } else if kind == bloodstream.pedals.CAB { 0x4A3020 } else { 0x2C2934 }
+    let pointer = if kind == bloodstream.pedals.AMP { 0xD03030 } else { mark }
+    for i in 0..ks.len() {
+        let t = b.travel(s, i)
+        let hot = focus == .Some(i)
+        let ii = i.to_i64()
+        if sliders(kind, v) {
+            let sx = x + 5 + ii * 11
+            c.well(sx + 4, y + 34, 3, 56, 0x100E14)
+            c.rect(sx + 2, y + 62, 7, 1, bloodstream.pix.dim(body, 120))
+            let ky = y + 86 - std.f32.round(t * 50.0).to_i64()
+            c.plate(sx + 1, ky - 2, 9, 6, if hot { 0xFFFFFF } else { 0xD8D4E0 })
+            c.rect(sx + 3, ky, 5, 1, 0x35313E)
+            c.small_mid(ks[i].name, sx + 5, y + (if i % 2 == 0 { 94 } else { 101 }), if hot { 0xFFFFFF } else { INK })
+        } else {
+            let k = knob_at(kind, ks.len(), i)
+            c.knob(x + k.x, y + k.y, k.r, t, cap, pointer, hot)
+            if kind == bloodstream.pedals.TUNER {
+                c.small("A4", x + 22, y + 90, INK)
+                c.small("${std.f32.round(b.rig.slots[s].vals[0].to_f32()).to_i64()}", x + 66, y + 90, INK)
+            } else {
+                c.small_mid(ks[i].name, x + k.x, y + k.y + k.r + 5, if hot { 0xFFFFFF } else { INK })
+            }
+        }
+    }
+    if focus is .Some(i) {
+        let text = bloodstream.pedals.show(ks[i], b.rig.slots[s].vals[i].to_f32())
+        let w = bloodstream.pix.small_w(text) + 6
+        c.rect(x + 95 - w, y + 107, w, 9, 0x0C0B10)
+        c.small(text, x + 98 - w, y + 109, 0xFFFFFF)
+    }
+}
+
+fn Board.tuner(b: Board, mut c: bloodstream.pix.Canvas, x: i64, y: i64, on: bool) {
+    c.well(x + 7, y + 30, 84, 48, 0x0B1410)
+    for i in 0..11i64 { c.rect(x + 14 + i * 7, y + (if i == 5 { 58 } else { 61 }), 1, if i == 5 { 9 } else { 5 }, 0x2C5A44) }
+    if !on { return }
+    if b.pitch is .Some(p) {
+        let good = std.f32.abs(p.cents) < 4.0
+        let ink: u32 = if good { 0x54FF9A } else { 0xFFC24A }
+        let name = bloodstream.tuner.note_name(p.midi)
+        c.big_mid(name, x + 49, y + 35, 3, ink)
+        c.small("${p.midi / 12 - 1}", x + 80, y + 51, ink)
+        let at = x + 49 + std.f32.round(std.f32.clamp(p.cents, 0.0 - 50.0, 50.0) * 0.7).to_i64()
+        c.rect(at - 1, y + 58, 3, 9, ink)
+        let cents = std.f32.round(p.cents).to_i64()
+        c.small_mid(if cents > 0 { "+${cents}" } else { "${cents}" }, x + 49, y + 70, ink)
+        if !good { c.small(if p.cents < 0.0 { ">" } else { "<" }, x + (if p.cents < 0.0 { 12 } else { 84 }), y + 41, ink) }
+    } else {
+        c.big_mid("--", x + 49, y + 40, 2, 0x2C5A44)
+    }
+}
+
+fn db_width(level: f32, w: i64) -> i64 {
+    let db = 20.0 * std.f32.log10(std.f32.max(level, 0.00001))
+    std.num.clamp(((db + 60.0) / 60.0 * w.to_f32()).to_i64(), 0i64, w)
+}
+
+fn meter(mut c: bloodstream.pix.Canvas, label: str, x: i64, y: i64, level: f32) {
+    c.small(label, x, y, FAINT)
+    let left = x + 11
+    c.rect(left, y, 64, 5, 0x0C0B10)
+    let n = db_width(level, 64)
+    for i in 0..n { if i % 3 != 2 { c.rect(left + i, y, 1, 5, if i > 58 { RED } else if i > 47 { 0xFFC24A } else { 0x4CD98A }) } }
+}
+
+fn Board.field(b: Board, mut c: bloodstream.pix.Canvas, h: Hit, label: str, text: str, x: i64, y: i64, w: i64) {
+    let hot = b.hover == h
+    c.well(x, y, w, 13, if hot { 0x2C2738 } else { 0x15131B })
+    c.small(label, x + 4, y + 4, FAINT)
+    let at = x + 6 + bloodstream.pix.small_w(label) + (if label.is_empty() { 0 } else { 2 })
+    c.small(bloodstream.pix.clip_text(text, x + w - at - 3), at, y + 4, if hot { 0xFFFFFF } else { INK })
+}
+
+fn Board.slider(b: Board, mut c: bloodstream.pix.Canvas, h: Hit, label: str, x: i64, y: i64, v: f64, lo: f64, hi: f64) {
+    let hot = b.hover == h
+    c.small(label, x, y + 4, if hot { 0xFFFFFF } else { FAINT })
+    c.well(x + 34, y + 5, 67, 3, 0x0C0B10)
+    let at = x + 34 + ((v - lo) / (hi - lo) * 66.0).to_i64()
+    c.rect(x + 35, y + 6, std.num.max(0i64, at - x - 35), 1, 0xFFC24A)
+    c.plate(at - 2, y + 1, 6, 11, if hot { 0xFFFFFF } else { 0xC8C4D4 })
+    if hot { c.rect(at - 14, y + 11, 30, 7, 0x0C0B10); c.small_mid("${bloodstream.pedals.tenths(v.to_f32())}DB", at + 1, y + 12, 0xFFFFFF) }
+}
+
+fn Board.top_bar(b: Board, mut c: bloodstream.pix.Canvas) {
+    if b.lay.tight {
+        c.big("BLOODSTREAM", 11, 25, 1, RED)
+    } else {
+        c.big("BLOODSTREAM", 12, 17, 2, 0x4A0A14)
+        c.big("BLOODSTREAM", 11, 15, 2, RED)
+        for (dx, len) in [(3i64, 4i64), (30, 2), (75, 5), (112, 3)] { c.rect(11 + dx, 29, 2, len, RED); c.dot(11 + dx, 29 + len, RED) }
+    }
+    let cx = b.lay.cx
+    let cy = b.lay.cy
+    let rx = b.lay.rx
+    let none = "NONE"
+    let inn = if b.in_ix < b.devices.len() { b.devices[b.in_ix].name.clone() } else { none.clone() }
+    let out = if b.out_ix < b.devices.len() { b.devices[b.out_ix].name.clone() } else { none.clone() }
+    b.field(mut c, .InMenu, "IN", inn, IN_X + cx, cy + 4, 148)
+    b.field(mut c, .Channel, "CH", "${b.channel + 1}", cx + 304, cy + 4, 32)
+    b.field(mut c, .OutMenu, "OUT", out, OUT_X + cx, cy + 4, 148)
+    b.slider(mut c, .Input, "GAIN", GAIN_X + cx, cy + 19, b.rig.input_db, 0.0 - 24.0, 24.0)
+    b.slider(mut c, .Master, "MASTER", MASTER_X + cx, cy + 19, b.rig.master_db, 0.0 - 60.0, 12.0)
+    b.field(mut c, .Buffer, "BUF", "${b.frames}", cx + 372, cy + 19, 44)
+    if b.running {
+        c.small("${bloodstream.pedals.tenths(b.latency_ms)}MS", cx + 422, cy + 21, INK)
+        c.small("CPU ${std.f32.round(b.meters.load * 100.0).to_i64()}%", cx + 422, cy + 28, if b.meters.load > 0.7 { RED } else { FAINT })
+        if b.meters.limit < 0.99 { c.small("LIMIT", cx + 462, cy + 21, RED) }
+    } else { c.small("STOPPED", cx + 422, cy + 24, RED) }
+    meter(mut c, "IN", rx + 497, 7, b.meters.input)
+    meter(mut c, "L", rx + 497, 16, b.meters.left)
+    meter(mut c, "R", rx + 497, 25, b.meters.right)
+    let hot = b.hover is .Live
+    let col: u32 = if b.live { 0xC22339 } else { 0x3A3546 }
+    c.plate(rx + 583, 5, 46, 27, if hot { bloodstream.pix.lit(col, 40) } else { col })
+    c.big_mid(if b.live { "LIVE" } else { "MUTED" }, rx + 606, 11, 1, INK)
+    c.small_mid(if b.live { "ESC MUTES" } else { "UNMUTE" }, rx + 606, 23, if b.live { 0xFFC0C8 } else { FAINT })
+}
+
+fn Board.bottom_bar(b: Board, mut c: bloodstream.pix.Canvas) {
+    let bar = b.lay.bar
+    let px = b.lay.px
+    let py = b.lay.bar + b.lay.py
+    for k in 0..bloodstream.pedals.KINDS {
+        let kind = SHELF[k]
+        let x = 11 + k.to_i64() * SHELF_STEP
+        let mid = x + SHELF_W / 2
+        let hot = b.hover == Hit.Add { kind }
+        let (base, mark) = paint(kind)
+        let y = bar + (if hot { 3 } else { 5 })
+        c.plate(x, y, SHELF_W, 33, if hot { bloodstream.pix.lit(base, 50) } else { base })
+        c.small_mid(bloodstream.pedals.name(kind), mid, y + 4, 0xFFFFFF)
+        c.knob(mid - 9, y + 17, 3, 0.4, 0x2C2934, mark, false)
+        c.knob(mid + 9, y + 17, 3, 0.7, 0x2C2934, mark, false)
+        c.small_mid("+", mid, y + 26, mark)
+    }
+    b.field(mut c, .PresetPrev, "", "<", px + 446, py + 4, 14)
+    c.well(px + 462, py + 4, 76, 13, 0x15131B)
+    let two = if b.preset + 1 < 10 { "0${b.preset + 1}" } else { "${b.preset + 1}" }
+    c.small_mid("PRESET ${two}", px + 500, py + 8, INK)
+    b.field(mut c, .PresetNext, "", ">", px + 540, py + 4, 14)
+    let hot = b.hover is .Save
+    c.plate(px + 560, py + 4, 69, 13, if hot { 0x5A5470 } else { 0x3A3546 })
+    c.small_mid("SAVE PRESET", px + 594, py + 8, INK)
+    c.small(bloodstream.pix.clip_text(b.note, if b.lay.cy > 0 { b.lay.w - 206 } else { 182 }), if b.lay.cy > 0 { 200 } else { px + 447 }, if b.lay.cy > 0 { py + 8 } else { py + 26 }, if b.warn { 0xFF8A6A } else { FAINT })
+}
+
+fn Board.popup(b: Board, mut c: bloodstream.pix.Canvas) {
+    if b.menu is .Closed { return }
+    let x = b.lay.cx + (if b.menu is .In { IN_X } else { OUT_X })
+    let oy = b.lay.cy
+    let list = b.choices()
+    c.shade(x + 3, oy + 21, 190, list.len().to_i64() * 11 + 4)
+    c.plate(x, oy + 18, 190, list.len().to_i64() * 11 + 4, PANEL)
+    let current = if b.menu is .In { b.in_ix } else { b.out_ix }
+    for i in 0..list.len() {
+        let y = oy + 20 + i.to_i64() * 11
+        if (b.hover == Hit.Item { ix: i }) { c.rect(x + 2, y, 186, 11, 0x54486A) }
+        if list[i] == current { c.rect(x + 5, y + 4, 3, 3, RED) }
+        c.small(bloodstream.pix.clip_text(b.devices[list[i]].name, 170), x + 12, y + 3, INK)
+    }
+}
+
+// --- Tests ---
+
+fn sample() -> Board {
+    Board { rig: bloodstream.rig.Rig.starter(), devices: [Device { name: "AIR", inputs: 2, outputs: 2 }, Device { name: "MIC", inputs: 1, outputs: 0 }], running: true }
+}
+
+test "dragging a pedal over another reorders the chain" {
+    let b = sample()
+    let first = b.rig.order[0]
+    let (x0, y0) = b.lay.pedal(0)
+    let (x1, y1) = b.lay.pedal(7)
+    b.down(x0 + 6, y0 + 135, 1)
+    assert b.drag is .Pedal { .. }
+    b.move_to(x1 + 40, y1 + 60, false)
+    b.up()
+    assert b.rig.order[7] == first
+    assert b.todo.chain
+}
+
+test "knobs drag, reset on double click, and stop at their ends" {
+    let b = sample()
+    let s = b.rig.order[2]
+    let (x, y) = b.lay.pedal(2)
+    let k = knob_at(b.rig.slots[s].kind, 3, 0)
+    b.down(x + k.x, y + k.y, 1)
+    b.move_to(x + k.x, y + k.y - 500, false)
+    assert b.rig.slots[s].vals[0] == 1.0
+    b.up()
+    b.down(x + k.x, y + k.y, 2)
+    assert std.f64.abs(b.rig.slots[s].vals[0] - 0.45) < 0.001
+}
+
+test "footswitch, variant arrows, remove and add all work by click" {
+    let b = sample()
+    let s = b.rig.order[1]
+    let (x, y) = b.lay.pedal(1)
+    let was = b.rig.slots[s].on
+    b.down(x + 49, y + 129, 1)
+    b.up()
+    assert b.rig.slots[s].on != was
+    b.down(x + 80, y + 20, 1)
+    assert b.rig.slots[s].variant == 1
+    b.down(x + 10, y + 20, 1)
+    b.down(x + 10, y + 20, 1)
+    assert b.rig.slots[s].variant == 2
+    b.down(x + 91, y + 7, 1)
+    assert b.rig.order.len() == 9
+    b.down(20, b.lay.bar + 10, 1)
+    assert b.rig.order.len() == 10
+}
+
+test "choosing a device mutes, restarts and prefers one interface for both ways" {
+    let b = sample()
+    b.live = true
+    b.out_ix = 1
+    b.down(IN_X + 10, 8, 1)
+    assert b.menu is .In
+    b.down(IN_X + 10, 24, 1)
+    assert b.menu is .Closed && b.todo.restart && !b.live
+    assert b.in_ix == 0 && b.out_ix == 0
+}
+
+test "knobs never overlap another control or leave the pedal" {
+    for kind in 1..=bloodstream.pedals.KINDS {
+        for v in 0..bloodstream.pedals.variants(kind).len() {
+            if sliders(kind, v) { continue }
+            let n = bloodstream.pedals.knobs(kind, v).len()
+            for i in 0..n {
+                let k = knob_at(kind, n, i)
+                assert k.x - k.r - 3 >= 2 && k.x + k.r + 3 <= PW - 2 && k.y - k.r - 3 >= 28 && k.y + k.r < 112
+                for j in 0..i {
+                    let o = knob_at(kind, n, j)
+                    let dx = k.x - o.x
+                    let dy = k.y - o.y
+                    assert dx * dx + dy * dy >= (k.r + o.r + 5) * (k.r + o.r + 5)
+                }
+            }
+        }
+    }
+}
+
+test "every window shape shows every slot and control, as large as it can" {
+    for (dw, dh) in [(640.0f32, 400.0f32), (900.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1080.0), (700.0, 1200.0), (3456.0, 2168.0), (500.0, 900.0)] {
+        let (l, s) = Layout.fit(dw, dh)
+        // The canvas covers the window, with less than one art pixel to spare.
+        assert l.w.to_f32() * s >= dw - 0.1 && l.w.to_f32() * s < dw + s + 0.1
+        assert l.h.to_f32() * s >= dh - 0.1 && l.h.to_f32() * s < dh + s + 0.1
+        let b = sample()
+        b.lay = l
+        for pos in 0..bloodstream.dsp.SLOTS {
+            let (x, y) = l.pedal(pos)
+            assert x >= 0 && x + PW <= l.w && y > l.top && y + PH < l.bar
+        }
+        for pos in 0..b.rig.order.len() {
+            let (x, y) = l.pedal(pos)
+            assert b.hit(x + 49, y + 129) == Hit.Foot { slot: b.rig.order[pos] }
+            b.mx = x + 40
+            b.my = y + 60
+            assert b.drop_pos() == pos
+        }
+        // Each control can be found somewhere in its bar.
+        for want in [Hit.Live, Hit.InMenu, Hit.OutMenu, Hit.Channel, Hit.Buffer, Hit.Input, Hit.Master, Hit.PresetPrev, Hit.PresetNext, Hit.Save, Hit.Add { kind: 1 }, Hit.Add { kind: 9 }] {
+            let found = false
+            for yy in 0..l.h {
+                if yy >= l.top && yy < l.bar { continue }
+                for xx in 0..l.w { if b.hit(xx, yy) == want { found = true } }
+            }
+            assert found
+        }
+    }
+}

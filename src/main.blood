@@ -1,0 +1,526 @@
+namespace bloodstream
+
+@derive(Copy)
+@repr(C, nopad)
+pub struct AudioAbi { priv tag: u8 }
+
+/// The CoreAudio host in `native/audio_mac.c`.
+pub extern service Audio {
+    fn init(cb: std.ffi.CFn<AudioAbi>, mem_len: u64, ctl_len: u64) -> u64 = "bs_init"
+    fn publish(ctl: [f32]) -> u64 = "bs_publish"
+    fn devices() -> u64 = "bs_devices"
+    fn device_name(i: u64, mut out: [u8]) -> u64 = "bs_device_name"
+    fn device_inputs(i: u64) -> u64 = "bs_device_inputs"
+    fn device_outputs(i: u64) -> u64 = "bs_device_outputs"
+    fn default_input() -> u64 = "bs_default_input"
+    fn default_output() -> u64 = "bs_default_output"
+    /// Begins starting duplex audio in the background; 0 when that is not possible.
+    fn start(input: u64, output: u64, frames: u64) -> u64 = "bs_start"
+    /// 0 idle, 1 starting, 2 just finished.
+    fn start_poll() -> u64 = "bs_start_poll"
+    /// 0, or a CoreAudio error code.
+    fn start_error() -> i64 = "bs_start_error"
+    fn stop() = "bs_stop"
+    fn input_channel(ch: u64) = "bs_input_channel"
+    fn sample_rate() -> u64 = "bs_sample_rate"
+    fn buffer_frames() -> u64 = "bs_buffer_frames"
+    fn latency_frames() -> u64 = "bs_latency_frames"
+    fn xruns() -> u64 = "bs_xruns"
+    fn calls() -> u64 = "bs_calls"
+    fn telemetry(mut out: [f32]) -> u64 = "bs_telemetry"
+    fn input_tail(mut out: [f32]) -> u64 = "bs_input_tail"
+    fn offline(input: [f32], mut l: [f32], mut r: [f32], sr: f32) -> u64 = "bs_offline"
+    fn reset() -> u64 = "bs_reset"
+    fn scale(src: [u32], w: u64, scale: f32, out_w: u64, y0: u64, y1: u64, mut dst: [u8]) -> u64 = "bs_scale"
+}
+
+priv extern service AudioSym {
+    @c_symbol("bs_process")
+    fn process() -> std.ffi.CFn<AudioAbi>
+}
+
+@derive(Copy)
+pub enum Msg { Tick, Down { x: f32, y: f32, clicks: u32 }, Move { x: f32, y: f32, fine: bool }, Up, Wheel { dy: f32, precise: bool }, Resized { info: ui.WindowInfo }, Mute }
+
+/// The canvas goes to the GPU in strips, so a moving meter does not resend the whole board.
+const STRIPS: u64 = 10
+
+@derive(std.Json)
+pub struct Settings { input: str = "", output: str = "", channel: u64 = 0, frames: u64 = 64, preset: u64 = 0 }
+
+pub struct App {
+    board: board.Board
+    images: Vec<ui.ImageId>
+    /// Window size in device pixels, device pixels per point, and per art pixel.
+    dw: u64 = 1280
+    dh: u64 = 800
+    dpi: f32 = 1.0
+    scale: f32 = 2.0
+    ctl: Vec<f32>
+    version: u64 = 1
+    gens: Vec<u64>
+    /// What each slot's impulse response was made from, to know when it is stale.
+    ir_keys: Vec<str>
+    ticks: u64 = 0
+    images_stale: bool = true
+    menu_open: bool = false
+    polled: u64 = 0
+    silent: u64 = 0
+    last_calls: u64 = 0
+    starting: bool = false
+    start_tick: u64 = 0
+}
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+fn App.new(move r: rig.Rig) -> App {
+    let images: Vec<ui.ImageId> = []
+    for _ in 0..STRIPS { images.push(ui.ImageId.none()) }
+    let gens: Vec<u64> = []
+    let keys: Vec<str> = []
+    for _ in 0..dsp.SLOTS { gens.push(1); keys.push("") }
+    App { board: board.Board { rig: move r }, images, ctl: zeros(dsp.CTL_LEN), gens, ir_keys: keys }
+}
+
+// --- Window ---
+
+/// First output row of strip `i`; `STRIPS` gives the end of the last one.
+fn App.strip(a: App, i: u64) -> u64 { a.dh * i / STRIPS }
+
+fn draw(a: App, mut v: ui.View<Msg>) {
+    let w = a.dw.to_f32() / a.dpi
+    v.col("board", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0B090F, 1.0)) }) }) { mut v =>
+        for i in 0..STRIPS {
+            let h = (a.strip(i + 1) - a.strip(i)).to_f32() / a.dpi
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => v.image("px", ui.Size { w, h }, a.images[i]) }
+        }
+    }
+    v.on_input { move ev => route(ev) }
+    v.key(.Escape, ui.Mods {}, Msg.Mute)
+}
+
+fn route(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { button, clicks } => if button is .Left { .Send(Msg.Down { x: ev.x, y: ev.y, clicks }) } else { .Pass },
+        .Move => .Send(Msg.Move { x: ev.x, y: ev.y, fine: ev.mods.shift }),
+        .Leave => .Send(Msg.Move { x: 0.0 - 1.0, y: 0.0 - 1.0, fine: false }),
+        .Up { .. } => .Send(Msg.Up),
+        .Cancel => .Send(Msg.Up),
+        .Wheel { dy, precise, .. } => .Send(Msg.Wheel { dy, precise }),
+        _ => .Pass,
+    }
+}
+
+fn App.on(mut a: App, move msg: Msg) {
+    // Points to art pixels.
+    let k = a.dpi / a.scale
+    match move msg {
+        .Tick => a.ticks += 1,
+        .Down { x, y, clicks } => a.board.down((x * k).to_i64(), (y * k).to_i64(), clicks),
+        .Move { x, y, fine } => a.board.move_to(std.f32.floor(x * k).to_i64(), std.f32.floor(y * k).to_i64(), fine),
+        .Up => a.board.up(),
+        .Wheel { dy, precise } => a.board.wheel(dy, precise),
+        .Resized { info } => {
+            if info.w < 1.0 || info.h < 1.0 { return }
+            a.dpi = std.f32.max(info.scale, 0.5)
+            a.dw = std.f32.round(info.w * a.dpi).to_u64()
+            a.dh = std.num.max(STRIPS, std.f32.round(info.h * a.dpi).to_u64())
+            let (lay, scale) = board.Layout.fit(a.dw.to_f32(), a.dh.to_f32())
+            a.board.lay = board.Layout { tight: scale / a.dpi < 1.8, ..lay }
+            a.scale = scale
+            // A held pedal or open menu belongs to the old layout.
+            a.board.drag = .Idle
+            a.board.menu = .Closed
+            a.images_stale = true
+            a.board.dirty = true
+        },
+        .Mute => { a.board.live = false; a.board.todo.knobs = true; a.board.dirty = true },
+    }
+}
+
+// --- Audio glue ---
+
+fn App.list_devices(mut a: App) needs { Audio } {
+    let was_in = a.device_named(a.board.in_ix)
+    let was_out = a.device_named(a.board.out_ix)
+    let list: Vec<board.Device> = []
+    for i in 0..Audio.devices() {
+        let buf: [u8; 128] = [0; 128]
+        let n = Audio.device_name(i, mut buf)
+        list.push(board.Device { name: std.text.from_utf8_lossy(buf[0..n]), inputs: Audio.device_inputs(i), outputs: Audio.device_outputs(i) })
+    }
+    a.board.devices = move list
+    a.choose(was_in, was_out)
+}
+
+fn App.device_named(a: App, i: u64) -> str { if i < a.board.devices.len() { a.board.devices[i].name.clone() } else { "" } }
+
+/// Picks devices by name: the saved ones, else an external interface, else the system defaults.
+fn App.choose(mut a: App, input: str, output: str) needs { Audio } {
+    let inn = Audio.default_input()
+    let out = Audio.default_output()
+    let found_in = false
+    let found_out = false
+    for i in 0..a.board.devices.len() {
+        let d = a.board.devices[i]
+        if d.inputs > 0 && !input.is_empty() && d.name == input { inn = i; found_in = true }
+        if d.outputs > 0 && !output.is_empty() && d.name == output { out = i; found_out = true }
+    }
+    if !found_in {
+        for i in 0..a.board.devices.len() {
+            let d = a.board.devices[i]
+            // Two or more inputs on a device that also plays is what a guitar interface looks like.
+            if d.inputs >= 2 && d.outputs >= 2 && !d.name.contains("Steam") && !d.name.contains("BlackHole") {
+                inn = i
+                if !found_out { out = i }
+                break
+            }
+        }
+    }
+    a.board.in_ix = inn
+    a.board.out_ix = out
+}
+
+fn App.start(mut a: App) needs { Audio } {
+    a.board.running = false
+    Audio.input_channel(a.board.channel)
+    a.starting = Audio.start(a.board.in_ix, a.board.out_ix, a.board.frames) != 0
+    a.start_tick = a.ticks
+    if a.starting { a.board.say("STARTING AUDIO...", false) } else { a.board.live = false; a.board.say("PICK AN INPUT AND OUTPUT", true) }
+}
+
+/// Follows a start in progress. True once audio has just come up.
+fn App.watch_start(mut a: App) -> bool needs { Audio } {
+    match Audio.start_poll() {
+        1 => {
+            if a.ticks == a.start_tick + 30 { a.board.say("WAITING FOR MICROPHONE PERMISSION", true) }
+            false
+        },
+        2 => {
+            a.starting = false
+            let err = Audio.start_error()
+            if err != 0 {
+                a.board.live = false
+                a.board.say("AUDIO ERROR ${err}", true)
+                return false
+            }
+            a.board.running = true
+            a.board.rate = Audio.sample_rate()
+            a.board.frames = Audio.buffer_frames()
+            a.board.latency_ms = Audio.latency_frames().to_f32() * 1000.0 / a.board.rate.to_f32()
+            a.silent = 0
+            a.last_calls = 0
+            a.board.say("${pedals.tenths(a.board.rate.to_f32() / 1000.0)}KHZ", false)
+            true
+        },
+        _ => { a.starting = false; false },
+    }
+}
+
+/// Sends the rig to the audio thread, rebuilding any impulse response that no longer fits.
+fn App.sync(mut a: App, chain: bool) needs { Audio, std.sys.Fs } {
+    let changed = chain
+    let sr = a.board.rate.to_f32()
+    for s in 0..dsp.SLOTS {
+        if a.board.rig.slots[s].kind != pedals.CAB { a.ir_keys[s] = ""; continue }
+        let v = a.board.rig.slots[s].variant
+        let path = a.board.rig.slots[s].ir_path.clone()
+        let key = "${v} ${a.board.rate} ${if v == pedals.CAB_USER { path } else { "" }}"
+        if key == a.ir_keys[s] { continue }
+        a.ir_keys[s] = key
+        let ir = if v == pedals.CAB_USER {
+            if path.is_empty() { cabs.model(0, sr) } else {
+                try { cabs.fit(cabs.parse_wav(std.sys.Fs.read_regular_bounded(path, 64000000)?)?, sr) } catch {
+                    std.sys.IoError { .. } => { a.board.say("CANNOT OPEN IR FILE", true); cabs.model(0, sr) },
+                    std.Malformed { .. } => { a.board.say("NOT A PCM WAV FILE", true); cabs.model(0, sr) },
+                }
+            }
+        } else { cabs.model(v, sr) }
+        for i in 0..ir.len() { a.ctl[dsp.C_IR + s * dsp.IR_TAPS + i] = ir[i] }
+        a.gens[s] = a.gens[s] + 1
+        changed = true
+    }
+    // Versions stay small enough for an f32 to hold exactly.
+    if changed { a.version = a.version % 1000000 + 1 }
+    a.board.rig.write_ctl(mut a.ctl, a.version, a.gens, a.board.live)
+    let _ = Audio.publish(a.ctl)
+}
+
+fn App.poll(mut a: App) needs { Audio } {
+    if !a.board.running { return }
+    let t: [f32; 16] = [0.0; 16]
+    let _ = Audio.telemetry(mut t)
+    let m = board.Meters { input: t[dsp.TEL_IN], left: t[dsp.TEL_OUT_L], right: t[dsp.TEL_OUT_R], limit: t[dsp.TEL_LIMIT], load: t[15] }
+    a.board.meters = m
+    a.board.dirty = true
+    if a.ticks % 3 == 0 {
+        let found: Option<tuner.Pitch> = .None
+        for s in a.board.rig.order {
+            if a.board.rig.slots[s].kind == pedals.TUNER && a.board.rig.slots[s].on {
+                let x = zeros(tuner.WINDOW)
+                if Audio.input_tail(mut x) > 0 { found = tuner.detect(x, a.board.rate.to_f32(), a.board.rig.slots[s].vals[0].to_f32()) }
+                break
+            }
+        }
+        a.board.pitch = found
+    }
+    // About once a second: is the interface still there, and is it sending anything?
+    if a.ticks % 30 == 0 {
+        let calls = Audio.calls()
+        if calls == a.last_calls {
+            Audio.stop()
+            a.board.running = false
+            a.board.live = false
+            a.list_devices()
+            a.board.say("INTERFACE LOST - PICK A DEVICE", true)
+            return
+        }
+        a.last_calls = calls
+        // Real converters always have some noise, so exact zeros mean macOS is holding input back.
+        a.silent = if m.input == 0.0 { a.silent + 1 } else { 0 }
+        if a.silent == 4 { a.board.say("NO INPUT - CHECK MIC PERMISSION", true) }
+    }
+}
+
+// --- Files ---
+
+fn folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/Library/Application Support/Bloodstream" }
+
+fn App.save_settings(a: App) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let s = Settings { input: a.device_named(a.board.in_ix), output: a.device_named(a.board.out_ix), channel: a.board.channel, frames: a.board.frames, preset: a.board.preset }
+    std.sys.Fs.make_dir_all(folder())?
+    std.sys.write_text("${folder()}/settings.json", std.json.encode(s))?
+}
+
+fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
+    try { std.json.decode<Settings>(std.sys.Fs.read_text("${folder()}/settings.json")?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Settings {},
+    }
+}
+
+fn preset_path(i: u64) -> str needs { std.sys.Env } { "${folder()}/preset-${i + 1}.json" }
+
+fn App.save_preset(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    try {
+        std.sys.Fs.make_dir_all(folder())?
+        std.sys.write_text(preset_path(a.board.preset), std.json.format_pretty(std.json.encode(a.board.rig))?)?
+        a.board.say("PRESET ${a.board.preset + 1} SAVED", false)
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => a.board.say("COULD NOT SAVE", true) }
+}
+
+/// Loads the chosen preset; an empty one leaves the board as it is, ready to be saved there.
+fn App.load_preset(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    let path = preset_path(a.board.preset)
+    if !(std.sys.Fs.exists(path) ?? false) { a.board.say("EMPTY - SAVE TO KEEP THIS BOARD", false); return }
+    try {
+        let r = std.json.decode<rig.Rig>(std.sys.Fs.read_text(path)?)?
+        r.sanitize()
+        a.board.rig = move r
+        a.board.say("PRESET ${a.board.preset + 1} LOADED", false)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => a.board.say("PRESET FILE IS DAMAGED", true) }
+}
+
+// --- Main loop ---
+
+fn App.work(mut a: App) needs { Audio, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    let t = a.board.todo
+    a.board.todo = board.Todo {}
+    let came_up = a.starting && a.watch_start()
+    if t.restart && a.starting {
+        // One start at a time: keep the request for when this one is done.
+        a.board.todo.restart = true
+        t.restart = false
+    }
+    if !(a.board.menu is .Closed) && !a.menu_open && !a.starting { a.list_devices() }
+    a.menu_open = !(a.board.menu is .Closed)
+    if t.save { a.save_preset() }
+    if t.load { a.load_preset() }
+    if t.channel { Audio.input_channel(a.board.channel) }
+    if t.pick_ir is .Some(slot) {
+        let picked = try {
+            ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a cabinet impulse response"), allowed_extensions: ["wav"] })?
+        } catch { _ => { a.board.say("COULD NOT OPEN THE FILE PICKER", true); .None } }
+        if picked is .Some(paths) { if paths.len() > 0 { a.board.rig.slots[slot].ir_path = paths[0].clone() } }
+        a.board.up()
+    }
+    if t.restart { a.start() }
+    if t.knobs || t.chain || t.load || came_up || t.pick_ir.is_some() { a.sync(t.chain || t.load || came_up) }
+    if t.restart || t.channel || t.save || t.load { try { a.save_settings()? } catch { std.sys.IoError { .. } => a.board.say("COULD NOT SAVE SETTINGS", true) } }
+    if a.ticks != a.polled { a.polled = a.ticks; a.poll() }
+}
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+fn window() -> u8 needs { ui.WindowHost, Audio, AudioSym, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    let a = App.new(rig.Rig.starter())
+    if Audio.init(AudioSym.process(), dsp.MEM_LEN, dsp.CTL_LEN) == 0 { return 3 }
+    let set = load_settings()
+    for f in board.BUFFERS { if f == set.frames { a.board.frames = f } }
+    a.board.preset = set.preset % board.PRESETS
+    if std.sys.Fs.exists(preset_path(a.board.preset)) ?? false { a.load_preset() }
+    a.list_devices()
+    a.choose(set.input, set.output)
+    a.board.channel = if a.board.in_ix < a.board.devices.len() && set.channel < a.board.devices[a.board.in_ix].inputs { set.channel } else { 0 }
+    a.sync(true)
+    a.start()
+
+    let lay = a.board.lay
+    let back = lay.backdrop()
+    let canvas = pix.Canvas.new(lay.w, lay.h)
+    let sent: Vec<u32> = []
+    let bytes = std.bytes.Bytes.new()
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    loop {
+        let alive = r.next(
+            mut a,
+            { (_s: App, mut sh: ui.app.Shell<Win, Msg>) -> () => {
+                sh.window(.Main, "Bloodstream", 1280.0, 800.0)
+                sh.on_change { info => Msg.Resized { info } }
+                sh.every("tick", std.time.millis(33), .Tick)
+            } },
+            { (_w: Win, s: App, mut v: ui.View<Msg>) -> () => draw(s, mut v) },
+            { (mut s: App, move msg: Msg, mut _c: ui.Cmds<Msg>) -> () => s.on(move msg) },
+        )
+        if !alive { break }
+        a.work()
+        if !a.board.dirty { continue }
+        a.board.dirty = false
+        if a.board.lay != lay {
+            lay = a.board.lay
+            back = lay.backdrop()
+            canvas = pix.Canvas.new(lay.w, lay.h)
+        }
+        a.board.draw(back, mut canvas)
+        let changed = false
+        let w = lay.w.to_u64()
+        for i in 0..STRIPS {
+            let y0 = a.strip(i)
+            let y1 = a.strip(i + 1)
+            // The art rows this strip shows, with one to spare for blending.
+            let from = std.num.min((y0.to_f32() / a.scale).to_u64(), lay.h.to_u64() - 1) * w
+            let to = std.num.min((y1.to_f32() / a.scale).to_u64() + 2, lay.h.to_u64()) * w
+            let same = !a.images_stale && sent.len() == canvas.px.len() && sent[from..to] == canvas.px[from..to]
+            if same { continue }
+            let need = (y1 - y0) * a.dw * 4
+            bytes.resize(need, 0)
+            if Audio.scale(canvas.px, w, a.scale, a.dw, y0, y1, mut bytes.slice_mut(0, need)) == 0 { continue }
+            let id = a.images[i]
+            let _ = r.with_window(.Main) { mut w => id = w.replace_image(id, bytes, a.dw, y1 - y0) }
+            a.images[i] = id
+            changed = true
+        }
+        a.images_stale = false
+        sent = canvas.px.clone()
+        if changed { r.invalidate(.Main) }
+    }
+    if !a.starting { Audio.stop() }
+    0
+}
+
+/// `bloodstream bench`: the heaviest full board through the real callback on its own thread.
+fn bench() needs { Audio, AudioSym, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = Audio.init(AudioSym.process(), dsp.MEM_LEN, dsp.CTL_LEN)
+    for rate in [48000u64, 88200, 96000] {
+        let a = App.new(rig.Rig.empty())
+        for kind in [1u64, 2, 3, 4, 5, 6, 7, 8, 2, 7, 8, 6] { let _ = a.board.rig.add(kind) }
+        a.board.rate = rate
+        for s in [7u64, 10] {
+            let ir = cabs.model(2, rate.to_f32())
+            for i in 0..ir.len() { a.ctl[dsp.C_IR + s * dsp.IR_TAPS + i] = ir[i] }
+        }
+        let _ = Audio.reset()
+        a.board.rig.write_ctl(mut a.ctl, 1, a.gens, true)
+        let _ = Audio.publish(a.ctl)
+        let n = rate * 4
+        let x: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { x.push(0.2 * std.f32.sin((i % rate).to_f32() * 691.15 / rate.to_f32())) }
+        let l = zeros(n)
+        let r = zeros(n)
+        let ns = Audio.offline(x, mut l, mut r, rate.to_f32())
+        std.sys.Stdio.write_out("12 pedals at ${rate} Hz: ${pedals.tenths(ns.to_f32() / 40000000.0)}% of one core\n")?
+    }
+}
+
+/// `bloodstream shot FILE W H`: a sample board as raw RGBA at a window size, for checking the artwork.
+fn shot(path: str, dw: u64, dh: u64) needs { std.sys.Fs, Audio } fails { std.sys.IoError } {
+    let (lay, scale) = board.Layout.fit(dw.to_f32(), dh.to_f32())
+    let b = board.Board { lay, rig: rig.Rig.starter(), running: true, latency_ms: 5.4, note: "88.2KHZ" }
+    b.rig.set_variant(3, 2)
+    let _ = b.rig.add(pedals.EQ)
+    b.rig.set_variant(10, 1)
+    b.rig.set_variant(7, 1)
+    let _ = b.rig.add(pedals.CAB)
+    b.rig.set_variant(11, 3)
+    b.devices = [board.Device { name: "AIR 192 4", inputs: 2, outputs: 2 }]
+    b.meters = board.Meters { input: 0.2, left: 0.4, right: 0.3, limit: 1.0, load: 0.07 }
+    b.pitch = .Some(tuner.name_pitch(110.4, 440.0))
+    let c = pix.Canvas.new(lay.w, lay.h)
+    b.draw(lay.backdrop(), mut c)
+    let out = std.bytes.Bytes.zeroed(dw * dh * 4)
+    let _ = Audio.scale(c.px, lay.w.to_u64(), scale, dw, 0, dh, mut out.slice_mut(0, dw * dh * 4))
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Audio, AudioSym, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "bench" { bench()?; return 0 }
+            if args.len() == 4 && args[0] == "shot" { shot(args[1], std.num.parse_u64(args[2]) ?? 1280, std.num.parse_u64(args[3]) ?? 800)?; return 0 }
+        } catch { std.sys.IoError { .. } => { return 1 } }
+        window()
+    }
+}
+
+test "clicks and drags reach the board through the window" {
+    let a = App.new(rig.Rig.starter())
+    let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    let slot = a.board.rig.order[2]
+    let was = a.board.rig.slots[slot].on
+    // Footswitch of the third pedal: art pixel (11 + 208 + 49, 42 + 129), two points each.
+    w.input_with(mut a, .Down { x: 536.0, y: 342.0 }, draw, { (mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> => { s.on(move m); c } })
+    assert a.board.rig.slots[slot].on != was
+    w.input_with(mut a, .Up { x: 536.0, y: 342.0 }, draw, { (mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> => { s.on(move m); c } })
+    // Its first knob, dragged up past the end.
+    let before = a.board.rig.slots[slot].vals[0]
+    w.input_with(mut a, .Down { x: 474.0, y: 184.0 }, draw, { (mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> => { s.on(move m); c } })
+    w.input_with(mut a, .Move { x: 474.0, y: 144.0 }, draw, { (mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> => { s.on(move m); c } })
+    assert a.board.rig.slots[slot].vals[0] > before
+}
+
+test "presets save, load and survive a damaged file" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let a = App.new(rig.Rig.starter())
+        a.board.rig.move_to(0, 5)
+        let order = a.board.rig.order.clone()
+        a.save_preset()
+        a.board.rig = rig.Rig.empty()
+        a.load_preset()
+        assert a.board.rig.order == order
+        let _ = try { std.sys.write_text(preset_path(0), "{ broken")?; true } catch { std.sys.IoError { .. } => false }
+        a.load_preset()
+        assert a.board.warn && a.board.rig.order == order
+    }
+}
+
+test "after a resize, clicks land where the pedals moved to" {
+    let a = App.new(rig.Rig.starter())
+    for (w, h, scale) in [(700.0f32, 1100.0f32, 1.0f32), (1720.0, 1000.0, 2.0), (1280.0, 800.0, 1.0)] {
+        a.on(Msg.Resized { info: ui.WindowInfo { w, h, scale } })
+        let (x, y) = a.board.lay.pedal(5)
+        let slot = a.board.rig.order[5]
+        let was = a.board.rig.slots[slot].on
+        let pt = a.scale / a.dpi
+        a.on(Msg.Down { x: (x + 49).to_f32() * pt, y: (y + 129).to_f32() * pt, clicks: 1 })
+        a.on(.Up)
+        assert a.board.rig.slots[slot].on != was
+    }
+}

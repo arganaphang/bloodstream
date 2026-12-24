@@ -1,0 +1,115 @@
+/// Pitch detection for the tuner. Runs on the UI thread over a copy of the dry input.
+namespace bloodstream.tuner
+
+pub const WINDOW: u64 = 16384
+
+@derive(Copy)
+pub struct Pitch { hz: f32, midi: i64, cents: f32 }
+
+const NOTES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+pub fn note_name(midi: i64) -> str { NOTES[(midi % 12).to_u64()].clone() }
+
+pub fn name_pitch(hz: f32, a4: f32) -> Pitch {
+    let n = 69.0 + 12.0 * std.f32.log2(hz / a4)
+    let near = std.f32.round(n)
+    Pitch { hz, midi: near.to_i64(), cents: (n - near) * 100.0 }
+}
+
+/// Normalised similarity of the signal with itself `lag` samples later (1 = identical).
+fn match_at(x: [f32], lag: u64, span: u64) -> f32 {
+    let ac: f32 = 0.0
+    let en: f32 = 0.0000001
+    for i in 0..span {
+        let a = x[i]
+        let b = x[i + lag]
+        ac += a * b
+        en += a * a + b * b
+    }
+    2.0 * ac / en
+}
+
+/// Finds the pitch between 50 and 1200 Hz, or `.None` when it is quiet or not a clear note.
+pub fn detect(x: [f32], sr: f32, a4: f32) -> Option<Pitch> {
+    let step = std.num.max(1u64, (sr / 11000.0).to_u64())
+    let low: Vec<f32> = Vec.with_capacity(x.len() / step + 1)
+    let power: f32 = 0.0
+    let at: u64 = 0
+    while at + step <= x.len() {
+        let s: f32 = 0.0
+        for k in 0..step { s += x[at + k] }
+        s = s / step.to_f32()
+        power += s * s
+        low.push(s)
+        at += step
+    }
+    let n = low.len()
+    if n < 512 || power / n.to_f32() < 0.0000004 { return .None }
+    let lsr = sr / step.to_f32()
+    let min_lag = std.num.max(2u64, (lsr / 1200.0).to_u64())
+    let max_lag = std.num.min((lsr / 50.0).to_u64(), n / 2)
+    let span = n - max_lag - 1
+    let scores: Vec<f32> = Vec.with_capacity(max_lag + 2)
+    let best: f32 = 0.0
+    let dipped = false
+    for lag in 0..=max_lag {
+        let s = match_at(low, lag, span)
+        // Skip the hump around zero lag.
+        if s < 0.3 { dipped = true }
+        let kept: f32 = if dipped && lag >= min_lag { s } else { 0.0 }
+        scores.push(kept)
+        best = std.f32.max(best, kept)
+    }
+    if best < 0.8 { return .None }
+    // The first strong peak is the fundamental; later ones are its multiples.
+    let coarse: u64 = 0
+    for lag in 1..max_lag {
+        if scores[lag] > 0.92 * best && scores[lag] >= scores[lag - 1] && scores[lag] >= scores[lag + 1] {
+            coarse = lag
+            break
+        }
+    }
+    if coarse == 0 { return .None }
+    // Refine at the full rate, where neighbouring lags are a few cents apart.
+    let from = std.num.max(2u64, (coarse - 1) * step)
+    let to = (coarse + 1) * step
+    if to + 2 >= x.len() / 2 { return .None }
+    let fspan = std.num.min(x.len() - to - 2, 8192u64)
+    let top: f32 = 0.0 - 1.0
+    let lag: u64 = from
+    for l in from..=to {
+        let s = match_at(x, l, fspan)
+        if s > top { top = s; lag = l }
+    }
+    let a = match_at(x, lag - 1, fspan)
+    let c = match_at(x, lag + 1, fspan)
+    let bend = a - 2.0 * top + c
+    let shift: f32 = if bend < 0.0 - 0.0000001 { 0.5 * (a - c) / bend } else { 0.0 }
+    .Some(name_pitch(sr / (lag.to_f32() + std.f32.clamp(shift, 0.0 - 1.0, 1.0)), a4))
+}
+
+test "guitar strings read within a cent at every common rate" {
+    for sr in [44100.0f32, 48000.0, 88200.0, 96000.0] {
+        for f in [73.42f32, 82.41, 110.0, 146.83, 196.0, 246.94, 329.63, 659.26] {
+            let x: Vec<f32> = []
+            for i in 0..WINDOW {
+                let t = 2.0 * 3.14159265358979 * f.to_f64() * i.to_f64() / sr.to_f64()
+                // A plucked string: strong harmonics above the fundamental.
+                x.push((0.05 * std.f64.sin(t) + 0.06 * std.f64.sin(2.0 * t) + 0.03 * std.f64.sin(3.0 * t)).to_f32())
+            }
+            let got = detect(x, sr, 440.0)
+            let .Some(p) = got else { assert false; return }
+            let err = 1200.0 * std.f32.log2(p.hz / f)
+            assert std.f32.abs(err) < 1.0
+        }
+    }
+}
+
+test "notes are named, detuning is signed, silence is no note" {
+    let p = name_pitch(82.41, 440.0)
+    assert note_name(p.midi) == "E" && std.f32.abs(p.cents) < 1.0
+    assert name_pitch(445.0, 440.0).cents > 15.0
+    assert name_pitch(440.0, 445.0).cents < 0.0 - 15.0
+    let quiet: Vec<f32> = []
+    for _ in 0..WINDOW { quiet.push(0.0) }
+    assert detect(quiet, 48000.0, 440.0).is_none()
+}

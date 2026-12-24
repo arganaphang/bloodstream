@@ -1,0 +1,216 @@
+/// A small software canvas in art pixels, drawn on the CPU and scaled up to fill the window.
+namespace bloodstream.pix
+
+pub struct Canvas { px: Vec<u32>, w: i64, h: i64 }
+
+pub fn Canvas.new(w: i64, h: i64) -> Canvas {
+    let px: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    for _ in 0..(w * h).to_u64() { px.push(0xFF000000) }
+    Canvas { px, w, h }
+}
+
+/// `0xRRGGBB` to the little-endian RGBA word the uploader wants.
+@inline
+pub fn rgb(c: u32) -> u32 { 0xFF000000 | ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) }
+
+/// Mixes `0xRRGGBB` colours; `t` runs from 0 (all `a`) to 256 (all `b`).
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let k = std.num.min(t, 256u32)
+    let j = 256 - k
+    let r = (((a >> 16) & 0xFF) * j + ((b >> 16) & 0xFF) * k) >> 8
+    let g = (((a >> 8) & 0xFF) * j + ((b >> 8) & 0xFF) * k) >> 8
+    let l = ((a & 0xFF) * j + (b & 0xFF) * k) >> 8
+    (r << 16) | (g << 8) | l
+}
+pub fn lit(c: u32, t: u32) -> u32 { mix(c, 0xFFFFFF, t) }
+pub fn dim(c: u32, t: u32) -> u32 { mix(c, 0x05040A, t) }
+
+@inline
+pub fn Canvas.dot(mut c: Canvas, x: i64, y: i64, col: u32) {
+    if x >= 0 && y >= 0 && x < c.w && y < c.h { c.px[(y * c.w + x).to_u64()] = rgb(col) }
+}
+
+pub fn Canvas.rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, col: u32) {
+    let v = rgb(col)
+    for yy in std.num.max(0i64, y)..std.num.max(std.num.max(0i64, y), std.num.min(c.h, y + h)) {
+        for xx in std.num.max(0i64, x)..std.num.max(std.num.max(0i64, x), std.num.min(c.w, x + w)) { c.px[(yy * c.w + xx).to_u64()] = v }
+    }
+}
+
+/// Darkens what is already there, for shadows and glass.
+pub fn Canvas.shade(mut c: Canvas, x: i64, y: i64, w: i64, h: i64) {
+    for yy in y..y + h {
+        for xx in x..x + w {
+            if xx >= 0 && yy >= 0 && xx < c.w && yy < c.h {
+                let i = (yy * c.w + xx).to_u64()
+                c.px[i] = 0xFF000000 | ((c.px[i] >> 1) & 0x7F7F7F)
+            }
+        }
+    }
+}
+
+const BAYER: [i64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+/// Ordered dither: whether a tone of `t` sixteenths lights this pixel.
+@inline
+pub fn dither(x: i64, y: i64, t: i64) -> bool { t > BAYER[((y & 3) * 4 + (x & 3)).to_u64()] }
+
+/// A vertical gradient from `a` to `b` in dithered steps.
+pub fn Canvas.fade(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, a: u32, b: u32) {
+    let steps: i64 = 5
+    for yy in 0..h {
+        let pos = yy * steps * 16 / h
+        for xx in 0..w {
+            let s = pos / 16 + (if dither(x + xx, y + yy, pos % 16) { 1i64 } else { 0 })
+            c.dot(x + xx, y + yy, mix(a, b, (s * 256 / steps).to_u32()))
+        }
+    }
+}
+
+/// A raised plate with clipped corners.
+pub fn Canvas.plate(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, col: u32) {
+    c.rect(x + 1, y, w - 2, h, dim(col, 190))
+    c.rect(x, y + 1, w, h - 2, dim(col, 190))
+    c.rect(x + 1, y + 1, w - 2, h - 2, col)
+    c.rect(x + 1, y + 1, w - 2, 1, lit(col, 90))
+    c.rect(x + 1, y + h - 2, w - 2, 1, dim(col, 90))
+}
+
+/// A sunken field, for screens and slots.
+pub fn Canvas.well(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, col: u32) {
+    c.rect(x, y, w, h, dim(col, 150))
+    c.rect(x + 1, y + 1, w - 2, h - 2, col)
+    c.rect(x + 1, y + h - 1, w - 2, 1, lit(col, 50))
+}
+
+fn upper(b: u8) -> u8 { if b >= 97 && b <= 122 { b - 32 } else { b } }
+
+/// Draws one glyph and returns how far to advance.
+fn Canvas.glyph(mut c: Canvas, g: str, x: i64, y: i64, k: i64, col: u32) -> i64 {
+    let gx: i64 = 0
+    let gy: i64 = 0
+    let w: i64 = 0
+    for i in 0..g.len() {
+        let b = g.byte(i)
+        if b == 47 {
+            gy += 1
+            gx = 0
+        } else {
+            if b == 35 { c.rect(x + gx * k, y + gy * k, k, k, col) }
+            gx += 1
+            w = std.num.max(w, gx)
+        }
+    }
+    (w + 1) * k
+}
+
+fn glyph_w(g: str) -> i64 {
+    let w: i64 = 0
+    while w.to_u64() < g.len() && g.byte(w.to_u64()) != 47 { w += 1 }
+    w + 1
+}
+
+pub fn small_w(s: str) -> i64 {
+    let w: i64 = 0
+    for i in 0..s.len() { w += glyph_w(bloodstream.font.small(upper(s.byte(i)))) }
+    std.num.max(0i64, w - 1)
+}
+pub fn big_w(s: str) -> i64 {
+    let w: i64 = 0
+    for i in 0..s.len() { w += glyph_w(bloodstream.font.big(upper(s.byte(i)))) }
+    std.num.max(0i64, w - 1)
+}
+pub fn Canvas.small(mut c: Canvas, s: str, x: i64, y: i64, col: u32) {
+    let at = x
+    for i in 0..s.len() { at += c.glyph(bloodstream.font.small(upper(s.byte(i))), at, y, 1, col) }
+}
+pub fn Canvas.small_mid(mut c: Canvas, s: str, cx: i64, y: i64, col: u32) { c.small(s, cx - small_w(s) / 2, y, col) }
+pub fn Canvas.big(mut c: Canvas, s: str, x: i64, y: i64, k: i64, col: u32) {
+    let at = x
+    for i in 0..s.len() { at += c.glyph(bloodstream.font.big(upper(s.byte(i))), at, y, k, col) }
+}
+pub fn Canvas.big_mid(mut c: Canvas, s: str, cx: i64, y: i64, k: i64, col: u32) { c.big(s, cx - big_w(s) * k / 2, y, k, col) }
+
+/// Cuts text to a width in pixels, marking the cut with a dot.
+pub fn clip_text(s: str, w: i64) -> str {
+    if small_w(s) <= w { return s.clone() }
+    let out = ""
+    for ch in s.chars() {
+        if ch > 126 { continue }
+        let next = "${out}${std.text.from_utf8([ch.to_u8()]) ?? ""}"
+        if small_w(next) + 2 > w { break }
+        out = move next
+    }
+    "${out}."
+}
+
+/// A round knob of radius `r` with its pointer at `t` (0..1) of a 270 degree sweep.
+pub fn Canvas.knob(mut c: Canvas, cx: i64, cy: i64, r: i64, t: f32, cap: u32, mark: u32, hot: bool) {
+    // Travel ticks around the rim.
+    for i in 0..11i64 {
+        let a = 2.3562 + 4.7124 * i.to_f32() / 10.0
+        let tx = cx.to_f32() + 0.5 + std.f32.cos(a) * (r + 3).to_f32()
+        let ty = cy.to_f32() + 0.5 + std.f32.sin(a) * (r + 3).to_f32()
+        let on = i.to_f32() / 10.0 <= t + 0.001
+        c.dot(std.f32.floor(tx).to_i64(), std.f32.floor(ty).to_i64(), if on { mark } else { 0x1A1820 })
+    }
+    let rr = r.to_f32()
+    for y in 0 - r - 1..=r + 1 {
+        for x in 0 - r - 1..=r + 1 {
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            let d = std.f32.sqrt(fx * fx + fy * fy)
+            if d <= rr + 0.4 {
+                if d > rr - 0.7 {
+                    c.dot(cx + x, cy + y, if hot { 0xFFFFFF } else { 0x08070C })
+                } else {
+                    // Lit from the upper left, in dithered bands.
+                    let light = 0.5 - (fx + fy) / (rr * 2.9)
+                    let side = d > rr * 0.68
+                    let tone = (std.f32.clamp(if side { light * 0.9 } else { 0.35 + light * 0.45 }, 0.0, 1.0) * 63.0).to_i64()
+                    let step = tone / 16 + (if dither(cx + x, cy + y, tone % 16) { 1i64 } else { 0 })
+                    c.dot(cx + x, cy + y, mix(dim(cap, 170), lit(cap, 110), (step * 64).to_u32()))
+                }
+            }
+        }
+    }
+    let a = 2.3562 + 4.7124 * std.f32.clamp(t, 0.0, 1.0)
+    let i = rr * 0.25
+    while i <= rr - 1.0 {
+        let px = std.f32.round(cx.to_f32() + std.f32.cos(a) * i).to_i64()
+        let py = std.f32.round(cy.to_f32() + std.f32.sin(a) * i).to_i64()
+        c.dot(px, py, mark)
+        i += 0.4
+    }
+}
+
+/// A round lamp; lit ones spill a dithered glow.
+pub fn Canvas.lamp(mut c: Canvas, cx: i64, cy: i64, on: bool, col: u32) {
+    if on {
+        for y in 0 - 7i64..=7 {
+            for x in 0 - 7i64..=7 {
+                let d = x * x + y * y
+                if d < 50 && d > 6 && dither(cx + x, cy + y, 9 - d / 6) { c.dot(cx + x, cy + y, mix(col, 0x100C14, 110)) }
+            }
+        }
+    }
+    for y in 0 - 2i64..=2 {
+        for x in 0 - 2i64..=2 {
+            if x * x + y * y <= 6 { c.dot(cx + x, cy + y, if on { col } else { dim(col, 190) }) }
+        }
+    }
+    c.dot(cx - 1, cy - 1, if on { 0xFFFFFF } else { dim(col, 120) })
+}
+
+test "every label character used by the catalogue has a glyph" {
+    let blank = bloodstream.font.small(32)
+    for kind in 1..=bloodstream.pedals.KINDS {
+        for v in 0..bloodstream.pedals.variants(kind).len() {
+            for k in bloodstream.pedals.knobs(kind, v) {
+                for i in 0..k.name.len() { assert bloodstream.font.small(k.name.byte(i)) != blank }
+                assert small_w(k.name) <= 30
+            }
+        }
+        assert big_w(bloodstream.pedals.name(kind)) <= 74
+    }
+}

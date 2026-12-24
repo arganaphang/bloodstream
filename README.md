@@ -1,4 +1,6 @@
-# Bloodstream
+<p align="center"><img src="docs/logo.png" width="160" alt="Bloodstream logo: a pixel-art blood drop with a pedal knob in it"></p>
+
+<h1 align="center">Bloodstream</h1>
 
 A pixel-art guitar pedalboard for macOS. Plug in through your audio interface, drag pedals into any
 order, and play. Written in Blood, with a small CoreAudio host in C.
@@ -19,6 +21,14 @@ Chain up to 12 pedals from ten types:
 | Amp | Clean, Crunch, Hi Gain |
 | Cab | 1x12, 2x12, 4x12, your own impulse response |
 | Tuner | Thru, Mute |
+
+## Screenshots
+
+The board fills any window and rearranges the pedals to keep them as large as possible.
+
+| Fullscreen | Tall window |
+|---|---|
+| <img src="docs/fullscreen.png" width="560" alt="Fullscreen: two rows of six pedals"> | <img src="docs/tall.png" width="220" alt="Tall window: three rows of four pedals"> |
 
 ## Run it
 
@@ -47,5 +57,6 @@ driver reports; built-in speakers add a lot.
 - `src/rig.blood`, `src/cabs.blood`, `src/tuner.blood`: chain model, impulse responses, pitch detection.
 - `src/board.blood`, `src/pix.blood`, `src/font.blood`: interaction, layout and drawing. The pedal grid reflows to fit the window.
 - `src/main.blood`: window, files, and the link to `native/audio_mac.c`.
+- `tools/logo.py`: draws the logo and app icon.
 
 `blood test` checks the signal chain. `blood run -- bench` measures CPU use.

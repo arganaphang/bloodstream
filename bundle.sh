@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 # Built aside and swapped in, so a copy that is open keeps running.
 NEW=dist/new/Bloodstream.app
 APP=$NEW/Contents
-mkdir -p "$APP/MacOS"
+mkdir -p "$APP/MacOS" "$APP/Resources"
+cp native/Bloodstream.icns "$APP/Resources/"
 blood build bloodstream.main --release -o "$APP/MacOS/Bloodstream"
 cat > "$APP/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -14,6 +15,7 @@ cat > "$APP/Info.plist" <<'P'
 <key>CFBundleName</key><string>Bloodstream</string>
 <key>CFBundleIdentifier</key><string>local.bloodstream</string>
 <key>CFBundleExecutable</key><string>Bloodstream</string>
+<key>CFBundleIconFile</key><string>Bloodstream</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>NSHighResolutionCapable</key><true/>

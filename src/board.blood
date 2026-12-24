@@ -15,7 +15,7 @@ pub const BUFFERS: [u64; 5] = [32, 64, 128, 256, 512]
 pub enum Hit {
     Nothing, Knob { slot: u64, knob: u64 }, Foot { slot: u64 }, Prev { slot: u64 }, Next { slot: u64 }, Remove { slot: u64 },
     Body { slot: u64, pos: u64 }, Add { kind: u64 }, Live, InMenu, OutMenu, Channel, Buffer, Item { ix: u64 },
-    PresetPrev, PresetNext, Save, Input, Master,
+    PresetPrev, PresetNext, Save, Import, Export, Input, Master,
 }
 
 @derive(Copy, Eq)
@@ -30,7 +30,7 @@ pub struct Device { name: str, inputs: u64, outputs: u64 }
 
 /// Work for the main loop, set by input handling and cleared once done.
 @derive(Copy)
-pub struct Todo { knobs: bool = false, chain: bool = false, restart: bool = false, channel: bool = false, save: bool = false, load: bool = false, pick_ir: Option<u64> = Option.None }
+pub struct Todo { knobs: bool = false, chain: bool = false, restart: bool = false, channel: bool = false, save: bool = false, load: bool = false, bring: bool = false, send: bool = false, pick_ir: Option<u64> = Option.None }
 
 @derive(Copy)
 pub struct Meters { input: f32 = 0.0, left: f32 = 0.0, right: f32 = 0.0, limit: f32 = 1.0, load: f32 = 0.0 }
@@ -188,9 +188,11 @@ pub fn Board.hit(b: Board, x: i64, y: i64) -> Hit {
         }
         let x = x - b.lay.px
         let y = y - b.lay.py
-        if inside(x, y, 446, b.lay.bar + 4, 14, 14) { return .PresetPrev }
-        if inside(x, y, 540, b.lay.bar + 4, 14, 14) { return .PresetNext }
-        if inside(x, y, 560, b.lay.bar + 4, 69, 14) { return .Save }
+        if inside(x, y, 446, b.lay.bar + 4, 12, 14) { return .PresetPrev }
+        if inside(x, y, 508, b.lay.bar + 4, 12, 14) { return .PresetNext }
+        if inside(x, y, 522, b.lay.bar + 4, 28, 14) { return .Save }
+        if inside(x, y, 552, b.lay.bar + 4, 37, 14) { return .Import }
+        if inside(x, y, 591, b.lay.bar + 4, 38, 14) { return .Export }
         return .Nothing
     }
     for pos in 0..b.rig.order.len() {
@@ -302,6 +304,8 @@ pub fn Board.down(mut b: Board, x: i64, y: i64, clicks: u32) {
         .PresetPrev => { b.preset = (b.preset + PRESETS - 1) % PRESETS; b.todo.load = true },
         .PresetNext => { b.preset = (b.preset + 1) % PRESETS; b.todo.load = true },
         .Save => b.todo.save = true,
+        .Import => b.todo.bring = true,
+        .Export => b.todo.send = true,
         .Input => { b.drag = .Input; b.move_to(x, y, false) },
         .Master => { b.drag = .Master; b.move_to(x, y, false) },
         _ => {},
@@ -730,14 +734,15 @@ fn Board.bottom_bar(b: Board, mut c: bloodstream.pix.Canvas) {
         c.knob(mid + 9, y + 17, 3, 0.7, 0x2C2934, mark, false)
         c.small_mid("+", mid, y + 26, mark)
     }
-    b.field(mut c, .PresetPrev, "", "<", px + 446, py + 4, 14)
-    c.well(px + 462, py + 4, 76, 13, 0x15131B)
+    b.field(mut c, .PresetPrev, "", "<", px + 446, py + 4, 12)
+    c.well(px + 460, py + 4, 46, 13, 0x15131B)
     let two = if b.preset + 1 < 10 { "0${b.preset + 1}" } else { "${b.preset + 1}" }
-    c.small_mid("PRESET ${two}", px + 500, py + 8, INK)
-    b.field(mut c, .PresetNext, "", ">", px + 540, py + 4, 14)
-    let hot = b.hover is .Save
-    c.plate(px + 560, py + 4, 69, 13, if hot { 0x5A5470 } else { 0x3A3546 })
-    c.small_mid("SAVE PRESET", px + 594, py + 8, INK)
+    c.small_mid("PRESET ${two}", px + 483, py + 8, INK)
+    b.field(mut c, .PresetNext, "", ">", px + 508, py + 4, 12)
+    for (h, label, x, w) in [(Hit.Save, "SAVE", 522i64, 28i64), (Hit.Import, "IMPORT", 552, 37), (Hit.Export, "EXPORT", 591, 38)] {
+        c.plate(px + x, py + 4, w, 13, if b.hover == h { 0x5A5470 } else { 0x3A3546 })
+        c.small_mid(label, px + x + w / 2, py + 8, INK)
+    }
     c.small(bloodstream.pix.clip_text(b.note, if b.lay.cy > 0 { b.lay.w - 206 } else { 182 }), if b.lay.cy > 0 { 200 } else { px + 447 }, if b.lay.cy > 0 { py + 8 } else { py + 26 }, if b.warn { 0xFF8A6A } else { FAINT })
 }
 
@@ -858,7 +863,7 @@ test "every window shape shows every slot and control, as large as it can" {
             assert b.drop_pos() == pos
         }
         // Each control can be found somewhere in its bar.
-        for want in [Hit.Live, Hit.InMenu, Hit.OutMenu, Hit.Channel, Hit.Buffer, Hit.Input, Hit.Master, Hit.PresetPrev, Hit.PresetNext, Hit.Save, Hit.Add { kind: 1 }, Hit.Add { kind: 9 }] {
+        for want in [Hit.Live, Hit.InMenu, Hit.OutMenu, Hit.Channel, Hit.Buffer, Hit.Input, Hit.Master, Hit.PresetPrev, Hit.PresetNext, Hit.Save, Hit.Import, Hit.Export, Hit.Add { kind: 1 }, Hit.Add { kind: 9 }] {
             let found = false
             for yy in 0..l.h {
                 if yy >= l.top && yy < l.bar { continue }

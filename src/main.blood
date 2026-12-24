@@ -302,26 +302,78 @@ fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-fn preset_path(i: u64) -> str needs { std.sys.Env } { "${folder()}/preset-${i + 1}.json" }
+fn preset_path(i: u64) -> str needs { std.sys.Env } { "${folder()}/preset-${i + 1}.bsrig" }
+/// Presets were JSON at first; those files still load.
+fn old_preset_path(i: u64) -> str needs { std.sys.Env } { "${folder()}/preset-${i + 1}.json" }
 
 fn App.save_preset(mut a: App) needs { std.sys.Fs, std.sys.Env } {
     try {
         std.sys.Fs.make_dir_all(folder())?
-        std.sys.write_text(preset_path(a.board.preset), std.json.format_pretty(std.json.encode(a.board.rig))?)?
+        std.sys.Fs.write_atomic(preset_path(a.board.preset), packfile.pack(a.board.rig, [], false).view_of())?
         a.board.say("PRESET ${a.board.preset + 1} SAVED", false)
-    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => a.board.say("COULD NOT SAVE", true) }
+    } catch { std.sys.IoError { .. } => a.board.say("COULD NOT SAVE", true) }
 }
 
 /// Loads the chosen preset; an empty one leaves the board as it is, ready to be saved there.
 fn App.load_preset(mut a: App) needs { std.sys.Fs, std.sys.Env } {
     let path = preset_path(a.board.preset)
-    if !(std.sys.Fs.exists(path) ?? false) { a.board.say("EMPTY - SAVE TO KEEP THIS BOARD", false); return }
+    let old = old_preset_path(a.board.preset)
     try {
-        let r = std.json.decode<rig.Rig>(std.sys.Fs.read_text(path)?)?
-        r.sanitize()
-        a.board.rig = move r
+        if std.sys.Fs.exists(path)? {
+            let got = packfile.unpack(std.sys.Fs.read_regular_bounded(path, packfile.MAX_BYTES)?.view_of())?
+            a.board.rig = got.rig.clone()
+        } else if std.sys.Fs.exists(old)? {
+            let r = std.json.decode<rig.Rig>(std.sys.Fs.read_text(old)?)?
+            r.sanitize()
+            a.board.rig = move r
+        } else {
+            a.board.say("EMPTY - SAVE TO KEEP THIS BOARD", false)
+            return
+        }
         a.board.say("PRESET ${a.board.preset + 1} LOADED", false)
     } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => a.board.say("PRESET FILE IS DAMAGED", true) }
+}
+
+/// Writes the board to a file that works on any Mac: cab files travel inside it.
+fn App.export_to(mut a: App, path: str) needs { std.sys.Fs } {
+    let cabs: Vec<packfile.Cab> = []
+    let missing = false
+    for s in a.board.rig.order {
+        let file = a.board.rig.slots[s].ir_path.clone()
+        if a.board.rig.slots[s].kind != pedals.CAB || a.board.rig.slots[s].variant != pedals.CAB_USER || file.is_empty() { continue }
+        try {
+            cabs.push(packfile.Cab { slot: s, name: "", wav: std.sys.Fs.read_regular_bounded(file, packfile.MAX_CAB)?.into_vec() })
+        } catch { std.sys.IoError { .. } => missing = true }
+    }
+    let target = if path.ends_with(".bsrig") { path.clone() } else { "${path}.bsrig" }
+    try {
+        std.sys.Fs.write_atomic(target, packfile.pack(a.board.rig, cabs, true).view_of())?
+        if missing { a.board.say("EXPORTED WITHOUT A CAB FILE", true) } else { a.board.say("EXPORTED ${board.file_name(target)}", false) }
+    } catch { std.sys.IoError { .. } => a.board.say("COULD NOT EXPORT", true) }
+}
+
+/// Puts a board from a file on screen. Presets stay as they are until SAVE.
+fn App.import_from(mut a: App, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let got = packfile.unpack(std.sys.Fs.read_regular_bounded(path, packfile.MAX_BYTES)?.view_of())?
+        let r = got.rig.clone()
+        // A cab that did not travel with the board cannot be found by its bare name.
+        for s in 0..r.slots.len() { r.slots[s].ir_path = "" }
+        for c in got.cabs {
+            let dir = "${folder()}/cabs"
+            std.sys.Fs.make_dir_all(dir)?
+            // Named by content, so importing twice keeps one copy and never replaces another file.
+            let file = "${dir}/${std.hash.xxh64(c.wav, 0)}-${packfile.safe_name(c.name)}"
+            if !std.sys.Fs.exists(file)? { std.sys.Fs.write_atomic(file, c.wav)? }
+            r.slots[c.slot].ir_path = file
+        }
+        a.board.rig = move r
+        a.board.say("IMPORTED ${board.file_name(path)}", false)
+        true
+    } catch {
+        std.sys.IoError { .. } => { a.board.say("COULD NOT READ THAT FILE", true); false },
+        std.Malformed { .. } => { a.board.say("NOT A BOARD FILE, OR DAMAGED", true); false },
+    }
 }
 
 // --- Main loop ---
@@ -339,6 +391,22 @@ fn App.work(mut a: App) needs { Audio, std.sys.Fs, std.sys.Env, ui.desktop.Host 
     a.menu_open = !(a.board.menu is .Closed)
     if t.save { a.save_preset() }
     if t.load { a.load_preset() }
+    let imported = false
+    if t.bring {
+        let picked = try {
+            ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Import a board"), allowed_extensions: ["bsrig"] })?
+        } catch { _ => { a.board.say("COULD NOT OPEN THE FILE PICKER", true); .None } }
+        if picked is .Some(paths) { if paths.len() > 0 { imported = a.import_from(paths[0]) } }
+        a.board.up()
+    }
+    if t.send {
+        let two = if a.board.preset + 1 < 10 { "0${a.board.preset + 1}" } else { "${a.board.preset + 1}" }
+        let picked = try {
+            ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export this board"), default_name: .Some("Board ${two}.bsrig"), allowed_extensions: ["bsrig"] })?
+        } catch { _ => { a.board.say("COULD NOT OPEN THE FILE PICKER", true); .None } }
+        if picked is .Some(path) { a.export_to(path) }
+        a.board.up()
+    }
     if t.channel { Audio.input_channel(a.board.channel) }
     if t.pick_ir is .Some(slot) {
         let picked = try {
@@ -348,7 +416,7 @@ fn App.work(mut a: App) needs { Audio, std.sys.Fs, std.sys.Env, ui.desktop.Host 
         a.board.up()
     }
     if t.restart { a.start() }
-    if t.knobs || t.chain || t.load || came_up || t.pick_ir.is_some() { a.sync(t.chain || t.load || came_up) }
+    if t.knobs || t.chain || t.load || came_up || imported || t.pick_ir.is_some() { a.sync(t.chain || t.load || came_up || imported) }
     if t.restart || t.channel || t.save || t.load { try { a.save_settings()? } catch { std.sys.IoError { .. } => a.board.say("COULD NOT SAVE SETTINGS", true) } }
     if a.ticks != a.polled { a.polled = a.ticks; a.poll() }
 }
@@ -362,7 +430,7 @@ fn window() -> u8 needs { ui.WindowHost, Audio, AudioSym, std.sys.Fs, std.sys.En
     let set = load_settings()
     for f in board.BUFFERS { if f == set.frames { a.board.frames = f } }
     a.board.preset = set.preset % board.PRESETS
-    if std.sys.Fs.exists(preset_path(a.board.preset)) ?? false { a.load_preset() }
+    if (std.sys.Fs.exists(preset_path(a.board.preset)) ?? false) || (std.sys.Fs.exists(old_preset_path(a.board.preset)) ?? false) { a.load_preset() }
     a.list_devices()
     a.choose(set.input, set.output)
     a.board.channel = if a.board.in_ix < a.board.devices.len() && set.channel < a.board.devices[a.board.in_ix].inputs { set.channel } else { 0 }
@@ -447,6 +515,28 @@ fn bench() needs { Audio, AudioSym, std.sys.Stdio } fails { std.sys.IoError } {
     }
 }
 
+/// Time to save and load a board, as binary and as the JSON it replaced.
+fn bench_files() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let r = rig.Rig.starter()
+    let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodstream-bench"
+    let n: u64 = 500
+    let t0 = std.perf.now_ns()
+    for _ in 0..n { std.sys.Fs.write_atomic("${base}.bsrig", packfile.pack(r, [], false).view_of())? }
+    let t1 = std.perf.now_ns()
+    for _ in 0..n { let _ = packfile.unpack(std.sys.Fs.read_regular_bounded("${base}.bsrig", packfile.MAX_BYTES)?.view_of())? }
+    let t2 = std.perf.now_ns()
+    for _ in 0..n { std.sys.write_text("${base}.json", std.json.format_pretty(std.json.encode(r))?)? }
+    let t3 = std.perf.now_ns()
+    for _ in 0..n { let _ = std.json.decode<rig.Rig>(std.sys.Fs.read_text("${base}.json")?)? }
+    let t4 = std.perf.now_ns()
+    let bin = std.sys.Fs.read("${base}.bsrig")?.len()
+    let text = std.sys.Fs.read("${base}.json")?.len()
+    std.sys.Fs.remove("${base}.bsrig")?
+    std.sys.Fs.remove("${base}.json")?
+    std.sys.Stdio.write_out("binary: save ${(t1 - t0) / n / 1000} us, load ${(t2 - t1) / n / 1000} us, ${bin} bytes\n")?
+    std.sys.Stdio.write_out("JSON:   save ${(t3 - t2) / n / 1000} us, load ${(t4 - t3) / n / 1000} us, ${text} bytes\n")?
+}
+
 /// `bloodstream shot FILE W H`: a sample board as raw RGBA at a window size, for checking the artwork.
 fn shot(path: str, dw: u64, dh: u64) needs { std.sys.Fs, Audio } fails { std.sys.IoError } {
     let (lay, scale) = board.Layout.fit(dw.to_f32(), dh.to_f32())
@@ -471,9 +561,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, Audio, AudioSym, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let args = std.os.args()
         try {
-            if args.len() == 1 && args[0] == "bench" { bench()?; return 0 }
+            if args.len() == 1 && args[0] == "bench" { bench_files()?; bench()?; return 0 }
             if args.len() == 4 && args[0] == "shot" { shot(args[1], std.num.parse_u64(args[2]) ?? 1280, std.num.parse_u64(args[3]) ?? 800)?; return 0 }
-        } catch { std.sys.IoError { .. } => { return 1 } }
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { return 1 } }
         window()
     }
 }
@@ -522,5 +612,46 @@ test "after a resize, clicks land where the pedals moved to" {
         a.on(Msg.Down { x: (x + 49).to_f32() * pt, y: (y + 129).to_f32() * pt, clicks: 1 })
         a.on(.Up)
         assert a.board.rig.slots[slot].on != was
+    }
+}
+
+test "JSON presets from older versions still load, and saving moves them to binary" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let a = App.new(rig.Rig.starter())
+        a.board.rig.move_to(0, 4)
+        let order = a.board.rig.order.clone()
+        std.sys.Fs.make_dir_all(folder())?
+        std.sys.write_text(old_preset_path(0), std.json.encode(a.board.rig))?
+        a.board.rig = rig.Rig.empty()
+        a.load_preset()
+        assert a.board.rig.order == order
+        a.board.rig.move_to(0, 1)
+        let newer = a.board.rig.order.clone()
+        a.save_preset()
+        a.load_preset()
+        assert a.board.rig.order == newer
+    }
+}
+
+test "an exported board imports on another Mac with its cab" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let a = App.new(rig.Rig.starter())
+        let cab = a.board.rig.order[6]
+        assert a.board.rig.slots[cab].kind == pedals.CAB
+        a.board.rig.set_variant(cab, pedals.CAB_USER)
+        std.sys.Fs.make_dir_all("mine")?
+        std.sys.Fs.write("mine/loud cab.wav", [9, 8, 7])?
+        a.board.rig.slots[cab].ir_path = "mine/loud cab.wav"
+        a.export_to("mine/board")
+        assert !a.board.warn
+        let b = App.new(rig.Rig.empty())
+        assert b.import_from("mine/board.bsrig")
+        assert b.board.rig.order == a.board.rig.order
+        let file = b.board.rig.slots[cab].ir_path.clone()
+        assert file.ends_with("loud_cab.wav") && file != "mine/loud cab.wav"
+        assert std.sys.Fs.read(file)? == [9, 8, 7]
+        // Something that is not a board leaves the current one alone.
+        assert !b.import_from("mine/loud cab.wav")
+        assert b.board.warn && b.board.rig.order == a.board.rig.order
     }
 }

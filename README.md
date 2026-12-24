@@ -48,13 +48,16 @@ driver reports; built-in speakers add a lot.
 - Drag a knob up or down; hold Shift for fine control, double-click to reset, or scroll over it.
 - Click the footswitch to bypass, the arrows to change variant, X to remove. Drag a pedal to move it.
 - A cab set to USER IR loads a WAV file; click the pedal to choose another.
-- Presets are JSON files in `~/Library/Application Support/Bloodstream`.
+- SAVE keeps the board in the preset slot shown. Presets live in `~/Library/Application Support/Bloodstream`.
+- EXPORT writes the board to a `.bsrig` file and IMPORT opens one. Your cab WAV travels inside the file, so
+  only share cabs you are allowed to pass on.
 
 ## Source
 
 - `src/dsp.blood`: the signal chain. Runs on the audio thread, so it must not allocate or block.
 - `src/pedals.blood`: every pedal, variant and knob range, shared by the engine and the board.
 - `src/rig.blood`, `src/cabs.blood`, `src/tuner.blood`: chain model, impulse responses, pitch detection.
+- `src/packfile.blood`: the `.bsrig` binary format, described at the top of the file.
 - `src/board.blood`, `src/pix.blood`, `src/font.blood`: interaction, layout and drawing. The pedal grid reflows to fit the window.
 - `src/main.blood`: window, files, and the link to `native/audio_mac.c`.
 - `tools/logo.py`: draws the logo and app icon.

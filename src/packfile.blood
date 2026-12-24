@@ -1,0 +1,174 @@
+/// `.bsrig`: a board as a small binary file, used for presets and for import and export.
+///
+/// Little-endian. `BSRG`, u16 version, u32 body length, u32 CRC-32 of the body, then the body:
+/// f32 master dB, f32 input dB, u8 pedal count, and per pedal in chain order u8 slot, u8 kind,
+/// u8 variant, u8 on, u8 knob count, f32 per knob, u16 name length, the cab file's name, u32
+/// length and the cab file itself (empty in presets, which keep the file's path as its name).
+namespace bloodstream.packfile
+
+pub const VERSION: u64 = 1
+const HEAD: u64 = 14
+/// No sane board is bigger; also bounds what an import may read.
+pub const MAX_BYTES: u64 = 100663296
+pub const MAX_CAB: u64 = 8388608
+
+/// A cab file carried inside an export.
+pub struct Cab { slot: u64, name: str, wav: Vec<u8> }
+
+pub struct Unpacked { rig: bloodstream.rig.Rig, cabs: Vec<Cab> }
+
+/// Packs a board. With `cabs`, those files go inside and only their names are written, so an
+/// export never carries paths from this Mac.
+pub fn pack(r: bloodstream.rig.Rig, cabs: [Cab], portable: bool) -> std.bytes.Bytes {
+    let room: u64 = 1024
+    for c in cabs { room += c.wav.len() }
+    let b = std.bytes.Bytes.with_capacity(room)
+    b.push_u32_le(std.f32.to_bits(r.master_db.to_f32()))
+    b.push_u32_le(std.f32.to_bits(r.input_db.to_f32()))
+    b.push_byte(r.order.len().to_u8())
+    for s in r.order {
+        b.push_byte(s.to_u8())
+        b.push_byte(r.slots[s].kind.to_u8())
+        b.push_byte(r.slots[s].variant.to_u8())
+        b.push_byte(if r.slots[s].on { 1 } else { 0 })
+        b.push_byte(r.slots[s].vals.len().to_u8())
+        for v in r.slots[s].vals { b.push_u32_le(std.f32.to_bits(v.to_f32())) }
+        let name = if portable { bloodstream.board.file_name(r.slots[s].ir_path) } else { r.slots[s].ir_path.clone() }
+        if name.len() > 4096 { name = "" }
+        b.push_u16_le(name.len().to_u16())
+        b.push_str(name)
+        let found = false
+        for c in cabs {
+            if c.slot == s && !found {
+                b.push_u32_le(c.wav.len().to_u32())
+                b.push_bytes(c.wav)
+                found = true
+            }
+        }
+        if !found { b.push_u32_le(0) }
+    }
+    let out = std.bytes.Bytes.with_capacity(HEAD + b.len())
+    out.push_str("BSRG")
+    out.push_u16_le(VERSION.to_u16())
+    out.push_u32_le(b.len().to_u32())
+    out.push_u32_le(std.hash.crc32(b.view_of()))
+    out.push_bytes(b.view_of())
+    out
+}
+
+/// Reads `n` bytes as a little-endian number and steps past them.
+fn num(d: [u8], mut at: u64, n: u64) -> u64 fails { std.Malformed } {
+    if n > d.len() - at { fail std.Malformed { at } }
+    let v: u64 = 0
+    for i in 0..n { v = v | (d[at + i].to_u64() << (8 * i)) }
+    at += n
+    v
+}
+fn float(d: [u8], mut at: u64) -> f64 fails { std.Malformed } {
+    let f = std.f32.from_bits(num(d, mut at, 4)?.to_u32())
+    if !std.f32.is_finite(f) { fail std.Malformed { at } }
+    f.to_f64()
+}
+
+/// Unpacks and checks a board; whatever the file says, the result is safe to play.
+pub fn unpack(d: [u8]) -> Unpacked fails { std.Malformed } {
+    if d.len() < HEAD || d[0] != 66 || d[1] != 83 || d[2] != 82 || d[3] != 71 { fail std.Malformed { at: 0 } }
+    let at: u64 = 4
+    if num(d, mut at, 2)? != VERSION { fail std.Malformed { at: 4 } }
+    if num(d, mut at, 4)? != d.len() - HEAD { fail std.Malformed { at: 6 } }
+    if num(d, mut at, 4)? != std.hash.crc32(d[HEAD..d.len()]).to_u64() { fail std.Malformed { at: 10 } }
+    let r = bloodstream.rig.Rig.empty()
+    let cabs: Vec<Cab> = []
+    r.master_db = float(d, mut at)?
+    r.input_db = float(d, mut at)?
+    let count = num(d, mut at, 1)?
+    for _ in 0..count {
+        let s = num(d, mut at, 1)?
+        if s >= r.slots.len() || r.order.contains(s) { fail std.Malformed { at } }
+        let kind = num(d, mut at, 1)?
+        let variant = num(d, mut at, 1)?
+        let on = num(d, mut at, 1)? != 0
+        let vals: Vec<f64> = []
+        for _ in 0..num(d, mut at, 1)? { vals.push(float(d, mut at)?) }
+        let name_len = num(d, mut at, 2)?
+        if name_len > d.len() - at { fail std.Malformed { at } }
+        let name = std.text.from_utf8_slice(d[at..at + name_len])?
+        at += name_len
+        let size = num(d, mut at, 4)?
+        if size > MAX_CAB || size > d.len() - at { fail std.Malformed { at } }
+        if size > 0 { cabs.push(Cab { slot: s, name: name.clone(), wav: d[at..at + size].to_vec() }) }
+        at += size
+        r.slots[s] = bloodstream.rig.Pedal { kind, variant, on, vals: move vals, ir_path: name }
+        r.order.push(s)
+    }
+    if at != d.len() { fail std.Malformed { at } }
+    r.sanitize()
+    Unpacked { rig: move r, cabs: move cabs }
+}
+
+/// A name from someone else's file made safe to use as a file name here.
+pub fn safe_name(s: str) -> str {
+    let out = ""
+    let file = bloodstream.board.file_name(s)
+    for i in 0..file.len() {
+        let c = file.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || (c == 46 && !out.is_empty())
+        if out.len() < 64 { out.push(if ok { std.text.from_utf8_lossy(file[i..i + 1]) } else { "_" }) }
+    }
+    if out.is_empty() { "cab.wav" } else { out }
+}
+
+fn example() -> bloodstream.rig.Rig {
+    let r = bloodstream.rig.Rig.starter()
+    r.move_to(1, 6)
+    r.master_db = 0.0 - 6.5
+    r.set_knob(2, 0, 0.77)
+    r.set_variant(6, 3)
+    r.slots[6].ir_path = "/Users/someone/IRs/my cab.wav"
+    r
+}
+
+test "a board comes back exactly, and portable files hide paths and carry the cab" {
+    let r = example()
+    let back = unpack(pack(r, [], false).view_of())?
+    assert back.rig.order == r.order && back.cabs.is_empty() && back.rig.master_db == r.master_db
+    for s in r.order {
+        assert back.rig.slots[s].kind == r.slots[s].kind && back.rig.slots[s].variant == r.slots[s].variant
+        assert back.rig.slots[s].on == r.slots[s].on && back.rig.slots[s].ir_path == r.slots[s].ir_path
+        for k in 0..r.slots[s].vals.len() { assert back.rig.slots[s].vals[k].to_f32() == r.slots[s].vals[k].to_f32() }
+    }
+    let cabs = [Cab { slot: 6, name: "my cab.wav", wav: [1, 2, 3, 4, 5] }]
+    let out = unpack(pack(r, cabs, true).view_of())?
+    assert out.rig.slots[6].ir_path == "my cab.wav"
+    assert out.cabs.len() == 1 && out.cabs[0].slot == 6 && out.cabs[0].wav == [1, 2, 3, 4, 5]
+}
+
+fn refused(d: [u8]) -> bool { try { let _ = unpack(d)?; false } catch { std.Malformed { .. } => true } }
+
+test "cut or altered files are refused, never trusted" {
+    let good = std.bytes.Bytes.into_vec(pack(example(), [], false))
+    for n in 0..good.len() { assert refused(good[0..n]) }
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 0x41
+        assert refused(bad)
+    }
+    // A wrong body with a matching checksum must still fail cleanly or load as a safe board.
+    for i in HEAD..good.len() {
+        let bad = good.clone()
+        bad[i] = 255
+        let crc = std.hash.crc32(bad[HEAD..bad.len()]).to_u64()
+        for k in 0..4u64 { bad[10 + k] = ((crc >> (8 * k)) & 255).to_u8() }
+        let got: Option<Unpacked> = try { .Some(unpack(bad)?) } catch { std.Malformed { .. } => .None }
+        if got is .Some(u) {
+            for s in u.rig.order { assert u.rig.slots[s].kind <= bloodstream.pedals.KINDS }
+        }
+    }
+}
+
+test "names from other people's files cannot leave the cab folder" {
+    assert safe_name("../../.zshrc") == "_zshrc"
+    assert safe_name("/etc/..") == "_."
+    assert safe_name("Big Cab 4x12.wav") == "Big_Cab_4x12.wav"
+    assert safe_name("") == "cab.wav"
+}
